@@ -150,6 +150,111 @@ Much richer: about 60 refs on the main window.
   click lands on whatever window covers that point and nothing is sent.
 - Message bubbles carry the id `chat_bubble_item_view`, handy for verifying a sent message.
 
+## Architecture in brief
+
+agent-desktop has **no model inside** and makes no LLM calls. It is a deterministic Rust tool:
+
+```
+ caller (LLM agent, script, …)   ← decides what to do
+   │ CLI: one JSON envelope per command │ MCP: `agent-desktop mcp` │ C library (crates/ffi)
+   ▼
+ src/            CLI, dispatch, JSON output
+ crates/core     snapshot/tree walk, refs + RefMap storage (~/.agent-desktop), strict ref
+                 re-identification, actionability checks, semantic vs physical delivery, wait, trace
+   │ PlatformAdapter trait
+   ▼
+ crates/macos (AX API) │ crates/windows (UI Automation) │ crates/linux (AT-SPI)
+```
+
+An LLM is the usual caller because choosing what to click from a JSON tree takes judgment. But the observe, act,
+verify loop lives entirely in the caller, so a plain program can drive it when the steps are known in advance.
+That is the basis for the RPA design below.
+
+## Design: RPA with an LLM-written "guide"
+
+Goal: control a **fixed app** (e.g. a stock trading app) for **fixed functions** (e.g. `buy <symbol> <qty> <price>`)
+without an LLM at runtime. An LLM explores the app once and writes a *guide*; a small runner replays the guide
+deterministically.
+
+```
+ ONE-TIME (LLM + agent-desktop)                 RUNTIME (no LLM)
+ ───────────────────────────────                ─────────────────────────────────────
+ LLM explores the app:                          main system ── "buy 2330 x1000 @ limit 1050"
+  snapshot / find / try steps                             │  HTTP / queue / CLI
+  on a paper or simulated account                         ▼
+        │                                       Runner (Python/Node, ~200 lines)
+        ▼                                        loads guide → for each step:
+ guide.yaml  ◄── human reviews & approves         find element → act → verify
+ (element lookups + steps + checks)                       │ shells out to agent-desktop
+                                                          ▼
+                                                trading app
+```
+
+### Rule: store how to find elements, never refs
+
+Refs (`@snap:e5`) belong to one snapshot and go stale. The guide stores **lookups** that
+`agent-desktop find` can run fresh every time, most stable first:
+
+1. `--native-id`: an ID the developer assigned (e.g. WeChat's `chat_input_field`). Survives language changes and redesigns best.
+2. `--role` + `--name … --exact` (e.g. `button` named `買進`).
+3. `--root <container>` when names repeat (cf. the two 傳送 matches in Teams).
+4. Coordinates only as a last resort, and relative to the window, not the screen.
+
+### Example guide
+
+```yaml
+app: "SomeTrader"
+requires: { launch_flags: null, headed: false }    # learned during exploration
+elements:
+  symbol_box:   { role: textfield, native_id: "order_symbol" }
+  qty_box:      { role: textfield, name: "數量", exact: true }
+  price_box:    { role: textfield, name: "價格", exact: true }
+  buy_button:   { role: button, name: "買進", exact: true }
+  confirm_dlg:  { surface: sheet, role: button, name: "確認送出", exact: true }
+  order_ok:     { text: "委託成功" }
+actions:
+  buy:
+    params: [symbol, qty, price]
+    steps:
+      - precheck: { exists: buy_button }              # logged in, on the order screen
+      - set_value: { target: symbol_box, value: "{symbol}" }
+      - verify:    { target: symbol_box, value_equals: "{symbol}" }
+      - set_value: { target: qty_box,    value: "{qty}" }
+      - set_value: { target: price_box,  value: "{price}" }
+      - click:     { target: buy_button }
+      - wait:      { appears: confirm_dlg, timeout_ms: 5000 }
+      - verify_dialog_shows: ["{symbol}", "{qty}", "{price}"]   # check before committing
+      - click:     { target: confirm_dlg }
+      - wait:      { appears: order_ok, timeout_ms: 10000 }
+    on_unexpected: abort_and_alert                    # never improvise
+```
+
+At runtime the runner fills in the parameters. For each step it runs `agent-desktop find … --first` to get a fresh
+ref, acts on it, and checks the result. `agent-desktop batch` alone is not enough: it runs a fixed list of commands,
+and one command can't pass the ref it found to the next. The runner is also where the safety rules live.
+
+### Risks and rules
+
+- **Probe the app first.** Everything depends on how much of the app is visible to accessibility tools. Run
+  `snapshot -i` on the order screen. Qt/native apps are usually fine (WeChat showed about 60 elements). WebView apps may
+  need a launch flag (Teams). Custom-drawn apps (canvas, some Java or game-style engines) may show almost nothing,
+  which leaves fragile coordinate clicking and possibly screen-text reading.
+- **Never retry an order on its own.** `delivered_unverified` with `retry: unsafe` means the order may or may not have
+  been placed. Check the order list or history before trying again, or you risk a double buy.
+- **Check the confirmation screen** (symbol, quantity, price) before the final click. Add hard limits such as maximum
+  quantity, maximum amount and an allowed symbol list, plus a dry-run mode that stops just before the commit.
+- **When something unexpected happens, stop.** A pop-up, login expiry, market-closed notice or changed screen aborts and
+  alerts. Optionally call the LLM then to diagnose the problem and propose a guide update for a person to approve.
+  Never let it improvise live orders.
+- **App updates break guides.** Rerun the exploration after updates, keep guides in version control, and run a daily
+  dry run against a known screen to catch breakage early.
+- **Login and 2FA** are handled by a person. The runner only checks that the app is logged in.
+- **Background mode or `--headed`.** If the app's buttons don't accept a background press (like WeChat's), the runner
+  needs `--headed`, so the app takes the foreground. Run it on a dedicated machine or session, e.g. an
+  `agent-desktop sandbox` macOS VM, not on a work desktop.
+- **Keep an audit trail.** Run with `--trace` and keep a screenshot of the confirmation screen for every order.
+- **Prefer an official broker API** if one exists; driving the app's screens makes sense when the app is the only way in.
+
 ## Privacy
 
 Snapshots contain everything the app shows: chat names, message text, presence, and in this test the full text of a
