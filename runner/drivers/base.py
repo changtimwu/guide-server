@@ -91,6 +91,9 @@ class Driver(ABC):
         """The page URL for web drivers; None where it doesn't apply."""
         return None
 
+    def begin_run(self) -> None:
+        """Called at the start of every run (the browser driver re-checks its page and saved login)."""
+
     def close(self) -> None:
         """Release resources (e.g. a browser session) when the server stops."""
 

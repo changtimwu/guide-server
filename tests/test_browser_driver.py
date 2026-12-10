@@ -6,6 +6,8 @@ Skipped when agent-browser is not installed. Uses its own agent-browser session 
 from __future__ import annotations
 
 import functools
+import json
+import os
 import http.server
 import re
 import shutil
@@ -36,11 +38,16 @@ def site():
     srv.shutdown()
 
 
-@pytest.fixture(scope="module")
-def guide(site):
+def web_guide(site: str, state: Path) -> dict:
     g = r.load_guide(ROOT / "guides" / "mockwebtrader.yaml")
-    g["browser"] = {**g["browser"], "start_url": site, "session": f"gs-test-{uuid.uuid4().hex[:8]}"}
+    g["browser"] = {**g["browser"], "start_url": site, "session": f"gs-test-{uuid.uuid4().hex[:8]}",
+                    "state": str(state)}
     return g
+
+
+@pytest.fixture(scope="module")
+def guide(site, tmp_path_factory):
+    return web_guide(site, tmp_path_factory.mktemp("state") / "none.json")  # logged in by the drv fixture
 
 
 @pytest.fixture(scope="module")
@@ -170,7 +177,8 @@ def test_guide_market_closed(runner, drv):
 def test_guide_session_expired(runner, drv):
     drv.click(drv.find({"role": "button", "name": "登出 (模擬逾時)", "exact": True})[0])
     res = runner.run("buy", BUY)
-    assert res.error["reason"] == "precheck_failed" and not runner.driver.find({"testid": "order-result"})
+    assert res.error["reason"] == "auth_expired" and not res.error["after_commit"]
+    assert "precheck_failed" in res.error["detail"] and not runner.driver.find({"testid": "order-result"})
 
 
 def test_guide_unexpected_alert_aborts(runner, drv):
@@ -242,3 +250,123 @@ def test_press_enter_submits(drv):
     drv.set_value(box, "demo")
     assert drv.press("Enter", box).detail == "pressed Enter"
     assert drv.find({"testid": "account-badge"})
+
+
+# ---- saved login (M4) ------------------------------------------------------------------------------------------
+
+def write_state(path: Path, site: str, logged_in: bool = True) -> None:
+    origin = site.rstrip("/")
+    state = {
+        "cookies": [
+            {"name": "sid", "value": "SECRET-sid", "domain": "127.0.0.1", "path": "/", "expires": -1,
+             "httpOnly": True, "secure": False, "session": True, "sameSite": "Lax"},
+            {"name": "pref", "value": "-dash", "domain": "127.0.0.1", "path": "/", "expires": 4102444800,
+             "httpOnly": False, "secure": False, "session": False},
+            {"name": "idp", "value": "SECRET-idp", "domain": ".idp.example", "path": "/", "expires": -1,
+             "httpOnly": True, "secure": True, "session": True},
+        ],
+        "origins": [
+            {"origin": origin, "localStorage": [{"name": "mwt.loggedIn", "value": json.dumps(logged_in)}]},
+            {"origin": "https://idp.example", "localStorage": [{"name": "t", "value": "SECRET-idp-ls"}]},
+        ],
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+@pytest.fixture()
+def fresh(site, tmp_path):
+    """A runner with its own, new browser session and a saved-login path under tmp_path."""
+    runners = []
+
+    def make(logged_in: bool | None = True) -> r.Runner:
+        state = tmp_path / "login.json"
+        if logged_in is not None:
+            write_state(state, site, logged_in)
+        run = r.Runner(web_guide(site, state))
+        runners.append(run)
+        return run
+    yield make
+    for run in runners:
+        run.driver.close()
+
+
+def test_saved_login_is_replayed_for_allowed_hosts_only(fresh):
+    run = fresh()
+    res = run.run("read_orders", {})
+    assert res.ok, res.error
+    cookies = {c["name"]: c for c in run.driver.run("cookies", "get")["cookies"]}
+    assert set(cookies) == {"sid", "pref"}                       # nothing for idp.example
+    assert cookies["sid"]["httpOnly"] and cookies["sid"]["sameSite"] == "Lax"
+    assert cookies["pref"]["value"] == "-dash" and not cookies["pref"]["session"]
+    assert "SECRET" not in json.dumps(res.__dict__, default=str)
+
+
+def test_no_saved_login_is_auth_expired_and_nothing_is_committed(fresh):
+    run = fresh(logged_in=None)
+    res = run.run("buy", BUY)
+    assert res.error["reason"] == "auth_expired" and not res.error["after_commit"]
+    assert "login_form" in res.error["detail"] and not res.committed
+
+
+def test_a_new_saved_login_is_picked_up_by_the_running_browser(fresh, site):
+    run = fresh(logged_in=False)
+    assert run.run("read_orders", {}).error["reason"] == "auth_expired"
+    write_state(Path(run.driver.state_path), site, logged_in=True)  # e.g. --login-browser while serving
+    assert run.run("read_orders", {}).ok
+
+
+def test_saved_login_readable_by_others_is_refused(fresh):
+    run = fresh()
+    os.chmod(run.driver.state_path, 0o644)
+    res = run.run("read_orders", {})
+    assert res.error["reason"] == "auth_state_error" and "chmod 600" in res.error["detail"]
+
+
+def test_closed_browser_gets_the_login_again(fresh):
+    run = fresh()
+    assert run.run("read_orders", {}).ok
+    run.driver.close()                                            # e.g. Chrome crashed or was closed
+    assert run.run("read_orders", {}).ok
+
+
+def test_login_browser_saves_a_checked_login(site, tmp_path):
+    g = web_guide(site, tmp_path / "saved" / "login.json")
+    said, asked = [], []
+    login_session = f"{g['browser']['session']}-login"
+
+    def ask(prompt: str) -> str:
+        asked.append(prompt)
+        if len(asked) == 2:  # the person logs in after the first, premature Enter
+            d = BrowserDriver({**g, "browser": {**g["browser"], "session": login_session, "allowed_domains": []}})
+            d.click(d.find({"role": "button", "name": "登入", "exact": True})[0])
+        return ""
+
+    path = r.login_browser(g, headed=False, ask=ask, say=said.append)
+    assert path == tmp_path / "saved" / "login.json" and len(asked) == 2
+    assert any("still logged out" in m for m in said) and any("runs will replay" in m for m in said)
+    assert oct(path.stat().st_mode & 0o777) == "0o600" and oct(path.parent.stat().st_mode & 0o777) == "0o700"
+    assert "mwt.loggedIn" in path.read_text()
+    assert login_session not in BrowserDriver(g).run("session", "list")["sessions"]
+    run = r.Runner(g)
+    try:
+        assert run.run("read_orders", {}).ok
+    finally:
+        run.driver.close()
+
+
+def test_login_browser_cancel_saves_nothing(site, tmp_path):
+    g = web_guide(site, tmp_path / "login.json")
+    assert r.login_browser(g, headed=False, ask=lambda p: "q", say=lambda m: None) is None
+    assert not (tmp_path / "login.json").exists()
+
+
+def test_login_browser_end_of_input_cancels(site, tmp_path):
+    g = web_guide(site, tmp_path / "login.json")
+
+    def eof(prompt):
+        raise EOFError
+    assert r.login_browser(g, headed=False, ask=eof, say=lambda m: None) is None
+    assert not (tmp_path / "login.json").exists()

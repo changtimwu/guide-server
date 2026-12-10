@@ -10,6 +10,13 @@ How lookups work, and why (agent-browser 0.45 behaviour, see issue #1):
 - text-only locators are presence checks inside a scope (the open modal dialog, or the page); they can't be acted on.
 - A native JS alert/confirm/prompt blocks every page read. It is visible as `surface: js_dialog`; any other lookup
   while one is open aborts with `unexpected_state` instead of guessing.
+
+Saved logins (M4): agent-browser refuses `--state` / `state load` together with `--allowed-domains`, because loading
+replays every saved origin. So a person logs in once in an unrestricted, headed login session (`--login-browser`),
+the state is saved to a 0600 file, and this driver replays it itself: only cookies and localStorage of hosts inside
+allowed_domains, each cookie with its own HttpOnly / Secure / SameSite / expiry flags. The replay happens when the
+browser has no page yet (first run, or after it was closed) and whenever the file changes. Nothing is ever written
+back to the file, so a run can't overwrite a good login.
 """
 from __future__ import annotations
 
@@ -18,6 +25,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .base import COMMON_LOCATOR_KEYS, Abort, ClickResult, Driver, Match
 
@@ -27,6 +35,18 @@ NOT_FOUND = ("did not match any element", "No accessibility node found", "Elemen
 BLOCKED = re.compile(r"A JavaScript (\w+) dialog is blocking the page: \"(.*?)\"", re.S)
 SNAP_LINE = re.compile(r'^\s*- (\S+)(?: "((?:[^"\\]|\\.)*)")?.*?\[[^\]]*\bref=(e\d+)')
 SURFACES = {"dialog": "dialog[open]", "page": None, "js_dialog": None}
+STATE_DIR = Path.home() / ".config" / "guide-server" / "browser-state"
+SAME_SITE = {"strict": "Strict", "lax": "Lax", "none": "None"}
+
+
+def host_allowed(url: str, allowed: list[str]) -> bool:
+    """`allowed` entries are host names, or `*.example.com` for any subdomain (as agent-browser uses them)."""
+    host = (urlsplit(url).hostname or "").lower()
+    for d in allowed:
+        d = d.lower()
+        if host == d or (d.startswith("*.") and (host == d[2:] or host.endswith(d[1:]))):
+            return True
+    return False
 
 
 class _NotFound(Exception):
@@ -50,7 +70,10 @@ class BrowserDriver(Driver):
         self.session: str = cfg.get("session") or re.sub(r"[^\w-]", "-", self.app).strip("-") or "guide"
         self.allowed_domains: list[str] = list(cfg.get("allowed_domains") or [])
         self._headed = bool(cfg.get("headed"))
-        self._started = False
+        self.state_path = Path(os.path.expanduser(cfg["state"])) if cfg.get("state") else STATE_DIR / f"{self.session}.json"
+        self.replay_state = True      # False for the login session itself
+        self._state_loaded: int | None = None  # mtime_ns of the state file replayed into this browser
+        self._checked = False         # start check done for the current run
 
     @property
     def headed(self) -> bool:
@@ -58,14 +81,14 @@ class BrowserDriver(Driver):
 
     # ---- agent-browser CLI ---------------------------------------------------
 
-    def run(self, *args: str, timeout: float = 60) -> dict:
+    def run(self, *args: str, timeout: float = 60, stdin: str | None = None) -> dict:
         cmd = [AGENT_BROWSER, "--session", self.session, "--json", "--no-auto-dialog"]
         if self.allowed_domains:
             cmd += ["--allowed-domains", ",".join(self.allowed_domains)]
         if self._headed:
             cmd.append("--headed")
         cmd += list(args)
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=stdin)
         try:
             env = json.loads(p.stdout)
         except json.JSONDecodeError:
@@ -82,17 +105,92 @@ class BrowserDriver(Driver):
                     else "browser_error",
                     f"{' '.join(args[:2])}: {err[:300]}")
 
-    def _start(self) -> None:
-        """Open start_url once per driver if the session has no page yet."""
-        if self._started:
+    def begin_run(self) -> None:
+        self._checked = False
+
+    def _start(self, open_page: bool = True) -> None:
+        """Once per run: if the browser has no page yet, or the saved login changed, replay the login and open
+        start_url (open_page=False when the caller is about to navigate anyway)."""
+        if self._checked:
             return
-        self._started = True
+        self._checked = True
         try:
             url = self.run("get", "url").get("url") or ""
         except (Abort, _NotFound):
             url = ""
-        if not url or url.startswith(("about:", "chrome:")):
+        fresh = not url or url.startswith(("about:", "chrome:"))
+        stamp = self._state_stamp() if self.replay_state else None
+        if fresh:
+            self._state_loaded = None  # a new browser: nothing of the old replay survives
+        if stamp is not None and stamp != self._state_loaded:
+            self._replay_state()
+            self._state_loaded = stamp
+            fresh = True  # the replay left the page on some origin's root
+        if fresh and open_page:
             self.run("open", self.start_url)
+
+    # ---- saved login -----------------------------------------------------------
+
+    def _allowed(self, url: str) -> bool:
+        return not self.allowed_domains or host_allowed(url, self.allowed_domains)
+
+    def _state_stamp(self) -> int | None:
+        try:
+            st = self.state_path.stat()
+        except FileNotFoundError:
+            return None
+        if st.st_mode & 0o077:
+            raise Abort("auth_state_error", f"the saved login {self.state_path.name} is readable by other users "
+                        "(chmod 600 it)")
+        return st.st_mtime_ns
+
+    def _replay_state(self) -> None:
+        """Replay cookies and localStorage of allowed hosts from the saved login (values never reach the result)."""
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            cookies = [c for c in data.get("cookies") or []
+                       if self._allowed("http://" + str(c.get("domain", "")).lstrip(".") + "/")]
+            origins = [o for o in data.get("origins") or [] if self._allowed(str(o.get("origin", "")))]
+        except (OSError, ValueError, AttributeError) as e:
+            raise Abort("auth_state_error", f"cannot read the saved login {self.state_path.name}: {type(e).__name__}")
+        for c in cookies:
+            args = ["cookies", "set", str(c["name"]), str(c["value"]), "--domain", str(c["domain"]),
+                    "--path", str(c.get("path") or "/")]
+            if c.get("httpOnly"):
+                args.append("--http-only")
+            if c.get("secure"):
+                args.append("--secure")
+            if str(c.get("sameSite", "")).lower() in SAME_SITE:
+                args += ["--same-site", SAME_SITE[str(c["sameSite"]).lower()]]
+            if not c.get("session") and float(c.get("expires") or -1) > 0:
+                args += ["--expires", str(int(c["expires"]))]
+            try:
+                self.run(*args)
+            except (Abort, _NotFound):
+                raise Abort("auth_state_error", f"could not restore cookie {c['name']!r} for {c['domain']}") from None
+        for o in origins:
+            items = [[str(i["name"]), str(i["value"])] for i in o.get("localStorage") or []]
+            if not items:
+                continue
+            self.run("open", str(o["origin"]).rstrip("/") + "/")
+            js = ("(() => { const kv = %s; for (const [k, v] of kv) localStorage.setItem(k, v); return kv.length })()"
+                  % json.dumps(items, ensure_ascii=False))
+            self.run("eval", "--stdin", stdin=js)
+
+    def save_state(self, path: Path) -> dict:
+        """Save this session's login to `path` (0600, directory 0700, atomic replace). Returns counts only."""
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.unlink(missing_ok=True)
+        self.run("state", "save", str(tmp))
+        os.chmod(tmp, 0o600)
+        data = json.loads(tmp.read_text(encoding="utf-8"))
+        os.replace(tmp, path)
+        cookies, origins = data.get("cookies") or [], data.get("origins") or []
+        return {"cookies": len(cookies), "origins": len(origins),
+                "allowed_cookies": sum(self._allowed("http://" + str(c.get("domain", "")).lstrip(".") + "/")
+                                       for c in cookies),
+                "allowed_origins": sum(self._allowed(str(o.get("origin", ""))) for o in origins)}
 
     # ---- lookups -------------------------------------------------------------
 
@@ -223,7 +321,7 @@ class BrowserDriver(Driver):
         return v if v not in (None, "") else self._text(m.ref) or v
 
     def navigate(self, url: str) -> None:
-        self._started = True
+        self._start(open_page=False)
         self.run("open", url)
 
     def select(self, m: Match, value: str, by: str = "label") -> None:

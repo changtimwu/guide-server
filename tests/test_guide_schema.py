@@ -113,3 +113,21 @@ def test_all_problems_are_reported_together():
     g = with_steps(DESKTOP, [{"clik": 1}, {"click": "nope"}, {"navigate": "start"}])
     g["elements"]["x"] = {"css": "#x"}
     assert len(problems(g)) == 4
+
+
+@pytest.mark.parametrize("change,expect", [
+    (lambda g: g.update(logged_out_when="nope"), "logged_out_when: 'nope' is not an element"),
+    (lambda g: g.update(logged_out_when=["login_form"]), "logged_out_when must name one element"),
+    (lambda g: g["browser"].update(state=""), "browser.state must be a file path"),
+    (lambda g: g["browser"].update(cookies="x"), "browser: unknown keys ['cookies']"),
+])
+def test_login_settings_are_checked(change, expect):
+    g = copy.deepcopy(WEB)
+    change(g)
+    assert any(expect in p for p in problems(g)), problems(g)
+
+
+def test_desktop_guides_may_name_a_logged_out_element():
+    g = copy.deepcopy(DESKTOP)
+    g["logged_out_when"] = next(iter(g["elements"]))
+    r.Runner(g)

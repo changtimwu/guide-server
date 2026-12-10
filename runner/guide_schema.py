@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 from drivers import Abort, Driver
+from drivers.browser import host_allowed
 
-TOP_KEYS = {"version", "app", "driver", "browser", "requires", "elements", "actions"}
-BROWSER_KEYS = {"start_url", "allowed_domains", "session", "headed"}
+TOP_KEYS = {"version", "app", "driver", "browser", "requires", "elements", "actions", "logged_out_when"}
+BROWSER_KEYS = {"start_url", "allowed_domains", "session", "headed", "state"}
 ACTION_KEYS = {"params", "limits", "steps", "on_abort"}
 PARAM_KEYS = {"name", "pattern", "type", "min", "max", "allowed"}
 
@@ -37,16 +38,6 @@ def step_verb(raw: Any) -> tuple[str, Any]:
     if len(items) != 1:
         raise ValueError(f"a step needs exactly one verb (plus optional commit), got {sorted(raw)}")
     return items[0]
-
-
-def host_allowed(url: str, allowed: list[str]) -> bool:
-    """`allowed` entries are host names, or `*.example.com` for any subdomain (as agent-browser uses them)."""
-    host = (urlsplit(url).hostname or "").lower()
-    for d in allowed:
-        d = d.lower()
-        if host == d or (d.startswith("*.") and (host == d[2:] or host.endswith(d[1:]))):
-            return True
-    return False
 
 
 def resolve_url(start_url: str, url: str | None) -> str:
@@ -73,6 +64,8 @@ def validate_guide(guide: Any, driver: Driver) -> None:
             errs.append("browser.allowed_domains must be a list of host names")
         elif allowed and not host_allowed(b.get("start_url", ""), allowed):
             errs.append(f"browser.start_url {b.get('start_url')!r} is not within allowed_domains {allowed}")
+        if "state" in b and not (isinstance(b["state"], str) and b["state"].strip()):
+            errs.append("browser.state must be a file path")
     elif "browser" in guide:
         errs.append(f"'browser' block given but driver is '{driver.kind}'")
 
@@ -93,6 +86,12 @@ def validate_guide(guide: Any, driver: Driver) -> None:
         for k in ([key] if isinstance(key, str) else key or []):
             if k not in elements:
                 errs.append(f"{where}: '{k}' is not an element")
+
+    if "logged_out_when" in guide:
+        if isinstance(guide["logged_out_when"], str):
+            need_element("logged_out_when", guide["logged_out_when"])
+        else:
+            errs.append("logged_out_when must name one element")
 
     actions = guide.get("actions") or {}
     if not actions:

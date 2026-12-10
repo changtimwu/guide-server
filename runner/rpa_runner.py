@@ -12,6 +12,8 @@ with no LLM at runtime.
       (every request needs `Authorization: Bearer <token>`; token from $GUIDE_SERVER_TOKEN or --token-file)
   uv run runner/rpa_runner.py guides/mocktrader.yaml --serve 0.0.0.0:8765 \
       --tls-cert server.crt --tls-key server.key [--tls-client-ca ca.crt]      (HTTPS, optional mTLS)
+  uv run runner/rpa_runner.py guides/mockwebtrader.yaml --login-browser
+      (web apps: a person logs in once in a browser window; the login is saved 0600 and replayed by later runs)
 
 The guide stores *lookups* (role / name / native_id / text / surface), never refs. Every step finds its
 element fresh, acts, and verifies. Anything unexpected aborts; nothing is ever improvised.
@@ -26,6 +28,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import socket
 import ssl
 import sqlite3
@@ -42,10 +45,12 @@ from typing import Any
 
 import yaml
 
-from drivers import Abort, Driver, Match, make_driver
+from drivers import Abort, BrowserDriver, Driver, Match, make_driver
 from guide_schema import host_allowed, resolve_url, step_verb, validate_guide
 
 POLL_S = 0.3
+# aborts that happen before the app is looked at, or that say something more specific than "logged out"
+NOT_UI_REASONS = {"bad_params", "limit", "guide_error", "auth_state_error"}
 
 
 # --------------------------------------------------------------------------- runner
@@ -177,6 +182,7 @@ class Runner:
         action = actions[action_name]
         try:
             self.check_params(action, params)
+            self.driver.begin_run()
             for i, raw in enumerate(action["steps"]):
                 step = fill(raw, params)
                 verb, arg = step_verb(step)
@@ -197,6 +203,11 @@ class Runner:
                     result.committed = True
             result.ok = True
         except Abort as e:
+            if not result.commit_attempted and e.reason not in NOT_UI_REASONS and self.logged_out():
+                key = self.guide["logged_out_when"]
+                e = Abort("auth_expired", f"the app shows '{key}': the login has expired or was never saved. "
+                          "Log in again (browser guides: --login-browser); nothing was committed. "
+                          f"[{e.reason}: {e.detail}]", e.data)
             result.error = {"reason": e.reason, "detail": e.detail, "data": e.data,
                             "after_commit": result.commit_attempted}
             touched_ui = bool(result.steps)
@@ -206,6 +217,16 @@ class Runner:
                 if not result.commit_attempted:
                     self._abort_cleanup(action, params, result)
         return result
+
+    def logged_out(self) -> bool:
+        """True if the guide's logged_out_when element is on screen (best effort: False if it can't be checked)."""
+        key = self.guide.get("logged_out_when")
+        if not key:
+            return False
+        try:
+            return bool(self.matches(key, {}))
+        except Abort:
+            return False
 
     def _abort_cleanup(self, action: dict, params: dict, result: RunResult) -> None:
         """Best-effort steps to leave the app in a neutral state (e.g. cancel an open dialog)."""
@@ -469,7 +490,11 @@ def serve(runner: Runner, addr: str, token: str, token_source: str, allow_remote
             if self.path == "/actions":
                 acts = {k: {"params": v.get("params", []), "requires_idempotency_key": has_commit_step(v)}
                         for k, v in runner.guide.get("actions", {}).items()}
-                return self._send(200, {"app": runner.guide["app"], "actions": acts})
+                info = {"app": runner.guide["app"], "driver": runner.driver.kind}
+                if isinstance(runner.driver, BrowserDriver):
+                    u = urllib.parse.urlsplit(runner.driver.start_url)
+                    info["origin"] = f"{u.scheme}://{u.netloc}"
+                return self._send(200, {**info, "actions": acts})
             if self.path.startswith("/runs/"):
                 key = urllib.parse.unquote(self.path[len("/runs/"):])
                 rec = idem.lookup(key) if KEY_RE.fullmatch(key) else None
@@ -559,7 +584,75 @@ def serve(runner: Runner, addr: str, token: str, token_source: str, allow_remote
     print(f"Guide Server: serving {runner.guide['app']} guide on {scheme}://{host}:{port}  (POST /run, GET /actions)\n"
           f"auth: Bearer token from {token_source}\n"
           f"tls: {tls_desc if tls else 'off (plain HTTP)'}\nidempotency store: {idem.path}", file=sys.stderr)
-    Server((host, int(port)), H).serve_forever()
+    srv = Server((host, int(port)), H)
+
+    def stop(signum: int, frame: Any) -> None:
+        # once: under `uv run` (or a shell job) the same signal often arrives twice, and a second one must not
+        # cut the shutdown short before the browser is closed
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        # let a run in progress finish rather than pull the browser out from under a commit
+        if not lock.acquire(timeout=120):
+            print("a run is still in progress after 120 s; closing anyway", file=sys.stderr)
+        runner.driver.close()
+        print("Guide Server stopped", file=sys.stderr)
+
+
+def login_browser(guide: dict, headed: bool = True, ask=input, say=print) -> Path | None:
+    """A person logs in (SSO, 2FA …) in an unrestricted browser window; the login is saved 0600 for later runs.
+
+    The login session is separate from the one runs use, and has no allowed_domains (an identity provider may live
+    on another domain); only the allowed hosts' part is replayed later. Returns the saved path, or None if cancelled.
+    """
+    b = guide.get("browser") or {}
+    run_driver = make_driver(guide)
+    if not isinstance(run_driver, BrowserDriver):
+        raise Abort("guide_error", "--login-browser needs a browser guide")
+    login_guide = {**guide, "browser": {**b, "session": f"{run_driver.session}-login", "allowed_domains": [],
+                                        "headed": headed}}
+    login_guide["browser"].pop("state", None)
+    checker = Runner(login_guide)
+    d: BrowserDriver = checker.driver  # type: ignore[assignment]
+    d.replay_state = False
+    key = guide.get("logged_out_when")
+    d.close()  # start from a clean login session
+    try:
+        d.navigate(run_driver.start_url)
+        say(f"Log in to {guide['app']} in the browser window ({run_driver.start_url}).")
+        while True:
+            try:
+                answer = ask("Press Enter when you are logged in (q to cancel): ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = "q"
+            if answer == "q":
+                say("cancelled; nothing saved")
+                return None
+            d.begin_run()
+            if key and checker.logged_out():
+                say(f"still logged out ('{key}' is on the page); finish logging in, then press Enter")
+                continue
+            break
+        if not key:
+            say("note: the guide has no logged_out_when element, so the login could not be checked")
+        counts = d.save_state(run_driver.state_path)
+        say(f"saved to {run_driver.state_path} (0600): {counts['cookies']} cookies, {counts['origins']} origins; "
+            f"runs will replay {counts['allowed_cookies']} cookies and {counts['allowed_origins']} origins "
+            f"within allowed_domains")
+        if run_driver.allowed_domains and not (counts["allowed_cookies"] or counts["allowed_origins"]):
+            say("warning: nothing in this login is within allowed_domains, so runs will not be logged in")
+        return run_driver.state_path
+    finally:
+        d.close()
 
 
 def main() -> None:
@@ -584,6 +677,8 @@ def main() -> None:
     ap.add_argument("--tls-key", type=Path, help="private key for --tls-cert (PEM, must be chmod 600)")
     ap.add_argument("--tls-client-ca", type=Path,
                     help="require client certificates signed by this CA (mutual TLS)")
+    ap.add_argument("--login-browser", action="store_true",
+                    help="browser guides: open a browser window to log in by hand, then save the login (0600)")
     ap.add_argument("--allow-remote", action="store_true",
                     help="allow plain-HTTP --serve on a non-loopback address (only behind a TLS proxy / SSH tunnel)")
     a = ap.parse_args()
@@ -596,6 +691,12 @@ def main() -> None:
         store.release(a.forget_key)
         print(json.dumps({"forgot": a.forget_key, "was": rec["status"]}, ensure_ascii=False))
         return
+    if a.login_browser:
+        try:
+            saved = login_browser(load_guide(a.guide))
+        except Abort as e:
+            sys.exit(f"{a.guide}: {e.detail}")
+        sys.exit(0 if saved else 1)
     try:
         runner = Runner(load_guide(a.guide), None if a.no_audit else a.audit_dir)
     except Abort as e:
@@ -615,7 +716,10 @@ def main() -> None:
     if not a.action:
         ap.error("action is required unless --serve")
     params = dict(p.split("=", 1) for p in a.params)
-    res = runner.run(a.action, params, a.dry_run)
+    try:
+        res = runner.run(a.action, params, a.dry_run)
+    finally:
+        runner.driver.close()  # a browser guide's login lives in the saved state file, not in this session
     print(json.dumps(res.__dict__, ensure_ascii=False, indent=2, default=str))
     sys.exit(0 if res.ok else 1)
 

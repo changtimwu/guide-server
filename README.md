@@ -67,7 +67,7 @@ uv run runner/rpa_runner.py guides/mocktrader.yaml read_orders
 
 | Endpoint | Does |
 |---|---|
-| `GET /actions` | Lists the guide's actions, their parameter rules, and `requires_idempotency_key` |
+| `GET /actions` | Lists the app, the `driver`, the start page's `origin` (browser guides), and the guide's actions with their parameter rules and `requires_idempotency_key` |
 | `POST /run` | Body `{"action": "buy", "params": {...}, "dry_run": false}`. Runs the action and returns the run result |
 | `GET /runs/<key>` | Status of an idempotency key (`in_progress`, `completed` or `interrupted`) and its stored result. 404 if unknown |
 
@@ -86,7 +86,8 @@ The run result is JSON with these fields:
 - `ok`, `action`, `params`, `dry_run`, `started`.
 - `steps`: per-step timing and details. A `read` step gives the value it read, e.g. `result_label='委託成功 #6'`.
 - `committed` and `commit_attempted`.
-- `error`: `reason`, `detail` and `after_commit`.
+- `error`: `reason`, `detail` and `after_commit`. `reason: auth_expired` means the app showed its login screen
+  before anything was committed: log in again (below) and retry with the same key.
 - `audit`: screenshot paths under `runs/`.
 
 `after_commit: true` means the irreversible click was at least attempted, so **a person must check the app**. The
@@ -173,6 +174,7 @@ Keys are stored in SQLite at `--idem-db` (default `~/.local/state/guide-server/i
 | `--idem-db PATH` | `~/.local/state/guide-server/idempotency.sqlite3` | Idempotency store |
 | `--idem-ttl-days N` | 30 | Purge completed keys after N days |
 | `--forget-key KEY` | | Delete one key record and exit |
+| `--login-browser` | | Browser guides: open a browser window, wait while a person logs in, save the login, and exit |
 | `--audit-dir DIR` / `--no-audit` | `runs/` | Screenshots of the confirmation and abort screens |
 | `--trace PATH` | | agent-desktop trace (JSONL) |
 
@@ -184,7 +186,7 @@ tool directly: it goes through a **driver**, chosen by the guide's `driver:` key
 | Driver | Status | Drives |
 |---|---|---|
 | `desktop` (default) | ✅ | Native apps through agent-desktop (OS accessibility tree) |
-| `browser` | ✅ prototype ([#1](https://github.com/changtimwu/agent-desktop-exp/issues/1): login handling still to come) | Web apps through agent-browser (headless Chrome) |
+| `browser` | ✅ prototype ([#1](https://github.com/changtimwu/agent-desktop-exp/issues/1)) | Web apps through agent-browser (headless Chrome) |
 
 A driver implements a small interface (`runner/drivers/base.py`):
 
@@ -216,6 +218,8 @@ browser:
   allowed_domains: ["127.0.0.1"]          # agent-browser --allowed-domains
   session: mockwebtrader                  # agent-browser --session (isolated cookies, storage and tabs)
   headed: false
+  # state: ~/.config/guide-server/browser-state/mockwebtrader.json   # the saved login (this is the default)
+logged_out_when: login_form               # an abort while this shows is reported as auth_expired
 elements:
   symbol_box:     { testid: order-symbol }
   buy_button:     { role: button, name: "買進", exact: true }
@@ -256,10 +260,33 @@ When a native `confirm()` is part of the flow, the guide answers it with the `di
 the commit step (see `buy_native_confirm` in `guides/mockwebtrader.yaml`). The cleanup step
 `dismiss_dialog_if_present` closes any native dialog left open after an abort.
 
-**Login.** Log in using the guide's own session and flags. Changing `--allowed-domains` (or other launch
-settings) makes agent-browser relaunch the browser, which loses the login. Also, agent-browser does not allow
-`--allowed-domains` together with saved login state (`--state`, `--profile`, `--restore`). The planned login
-helper is tracked in [#1](https://github.com/changtimwu/agent-desktop-exp/issues/1).
+**Login is a person's job.** Log in once, in a real browser window:
+
+```bash
+uv run runner/rpa_runner.py guides/mockwebtrader.yaml --login-browser
+# Log in to MockWebTrader in the browser window (http://127.0.0.1:8799/).
+# Press Enter when you are logged in (q to cancel):
+# saved to ~/.config/guide-server/browser-state/mockwebtrader.json (0600): 2 cookies, 1 origins;
+# runs will replay 2 cookies and 1 origins within allowed_domains
+```
+
+- The window uses its own session (`<session>-login`) with **no** domain limit, so single sign-on and 2FA pages on
+  other domains work. The helper won't save while `logged_out_when` is still on the page.
+- The login is saved with `state save` to `browser.state` (file `0600`, folder `0700`, replaced atomically).
+- agent-browser refuses `state load` / `--state` in a browser started with `--allowed-domains`, because loading
+  replays every saved origin. So the driver replays the file itself, and **only for hosts inside
+  `allowed_domains`**:
+  - each cookie is set with its own HttpOnly, Secure, SameSite and expiry flags (agent-browser's file import drops
+    HttpOnly, so it isn't used);
+  - localStorage is set for each allowed origin.
+- The browser starts on the first run, not when the server starts. The login is replayed into a new browser,
+  and again whenever the file changes, so re-logging in while the server runs needs no restart.
+- Runs never write the login back, so a run can't overwrite a good login. A login file readable by other users is
+  refused (`auth_state_error`).
+- If the guide's `logged_out_when` element is on screen when a run aborts before its commit step, the reason is
+  `auth_expired` (422, key released).
+- The server closes its browser when it stops (SIGTERM or Ctrl-C), after waiting for a run in progress to finish.
+  The one-shot CLI closes it after its run.
 
 A browser run needs no unlocked screen and no visible window, and an order on the mock page takes about 0.5 s,
 compared with about 7 s through the desktop driver.
@@ -347,7 +374,8 @@ problem at once:
 - a `{placeholder}` that isn't one of the action's parameters;
 - more than one `commit: true` per action;
 - a bad regex or key name;
-- a `start_url` or `navigate` URL outside `allowed_domains`.
+- a `start_url` or `navigate` URL outside `allowed_domains`;
+- a `logged_out_when` that isn't an element, or an empty `browser.state`.
 
 ```
 guides/bad.yaml: 3 problem(s):
@@ -394,10 +422,10 @@ fake trading app driver, `tests/test_runner_core.py` (13 tests):
 - commit-click errors, before and after the click;
 - guide load errors: unknown driver, unsupported locator key, bad `within`.
 
-**Guide checker, no GUI:** `tests/test_guide_schema.py` (31 tests). Both shipped guides are valid, every kind
+**Guide checker, no GUI:** `tests/test_guide_schema.py` (36 tests). Both shipped guides are valid, every kind
 of problem is caught, and all problems are reported together.
 
-**Browser driver:** `tests/test_browser_driver.py` (23 tests) runs `mock-web/` in real headless Chrome through
+**Browser driver:** `tests/test_browser_driver.py` (31 tests) runs `mock-web/` in real headless Chrome through
 agent-browser. It is skipped if agent-browser is not installed.
 - Lookups: test id, role/name, substring match → ambiguous while `exact` → one, hidden element → absent, several
   CSS matches → not actionable.
@@ -414,14 +442,30 @@ agent-browser. It is skipped if agent-browser is not installed.
   - `navigate` outside `allowed_domains` → `navigation_blocked`, while relative paths work;
   - `url_matches` mismatch → `verify_failed`;
   - `press Enter` submits a form.
+- Saved login (each test in a new browser):
+  - replayed for allowed hosts only; HttpOnly, SameSite and expiry kept; no cookie values in the result;
+  - no saved login → `auth_expired`, nothing committed;
+  - a login saved while the browser runs is picked up by the next run;
+  - a login file readable by others → `auth_state_error`;
+  - a closed browser gets the login again on the next run;
+  - `--login-browser` (driven headless in the test) won't save until the login form is gone, saves `0600` in a
+    `0700` folder, closes its window, and a run then works; `q` or end of input saves nothing.
 
-All 67 tests passed 3 runs in a row, in about 18 s per run. Through the Guide Server over HTTPS:
+All 80 tests passed. Through the Guide Server over HTTPS:
 - `/actions` works;
 - a buy without a key gets 400;
 - a dry run cancels, with 2 audit screenshots;
 - a buy with key W1 places the order in 0.5 s;
 - retrying W1 replays it with no new order;
 - an over-limit request gets 422 and the key is released.
+
+Login through the Guide Server over HTTPS:
+- no browser runs until the first request;
+- `/actions` shows `driver: browser` and `origin`;
+- the first run replays the saved login and a buy (key M1) places order #1;
+- with the saved login replaced by a logged-out one, a buy (key M2) gets 422 `auth_expired`, with the key released;
+- after a new login is saved while the server runs, retrying M2 places order #2;
+- SIGTERM stops the server and closes its browser session.
 
 **MockTrader:** run on macOS 26 with agent-desktop 1.4.0. All runs were headless. The whole table below was
 rerun after the driver refactor, with the same results.
@@ -452,6 +496,14 @@ rerun after the driver refactor, with the same results.
 
 - A single shared token: no per-client tokens or rotation. TLS certificates are reloaded only on restart.
 - The runner assumes one app window; there is no `--window-id` selection yet.
+- Saved web logins:
+  - the file is plain JSON protected only by `0600` (agent-browser's `AGENT_BROWSER_ENCRYPTION_KEY` encryption
+    isn't supported by the replay);
+  - while replaying, cookie values are passed to agent-browser as command-line arguments, which on macOS only the
+    same user and root can read;
+  - sessionStorage is not replayed;
+  - a site that keeps its login only in a server-side session tied to something else (e.g. the IP) may still
+    need a fresh login.
 - Idempotency covers the Guide Server only, not the one-shot CLI.
 - After an error at the commit step, the app may be left with a dialog open. This is by design, until a person
   checks it.
@@ -470,7 +522,8 @@ rerun after the driver refactor, with the same results.
   - Custom-drawn apps (canvas, some Java or game engines) may expose almost nothing.
 - **Prefer an official broker API** if one exists. Driving the app's screens makes sense when the app is the only
   way in.
-- **Login and 2FA** stay with a person. The guide only checks that the app is logged in.
+- **Login and 2FA** stay with a person (`--login-browser` for web apps). The guide only checks that the app is
+  logged in, and `logged_out_when` turns a login screen into `auth_expired`.
 - **When something unexpected happens, stop and alert.** An LLM may then diagnose the problem and propose a guide
   update for a person to approve. It must never place live orders itself.
 
@@ -551,7 +604,7 @@ and uploads.
 | Path | What |
 |---|---|
 | `runner/rpa_runner.py` | The runner core and Guide Server. Python, run with `uv run`; PyYAML comes from the inline script metadata |
-| `runner/drivers/` | `base.py`: driver interface, `Abort`, `Match`; `desktop.py`: the agent-desktop driver; `browser.py`: the agent-browser driver |
+| `runner/drivers/` | `base.py`: driver interface, `Abort`, `Match`; `desktop.py`: the agent-desktop driver; `browser.py`: the agent-browser driver and saved-login replay |
 | `guides/mockwebtrader.yaml`, `mock-web/index.html` | Browser guide and the mock web trading page it drives: login, order form with an order-type dropdown, a modal confirm, a decoy 買進說明 button, and test switches (kept across reloads) for market closed, native `confirm()`, slow response, surprise `alert()` and session expiry |
 | `tests/test_browser_driver.py` | Browser driver and guide tests in headless Chrome |
 | `runner/guide_schema.py`, `tests/test_guide_schema.py` | The load-time guide check, and its tests |

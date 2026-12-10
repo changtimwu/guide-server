@@ -10,6 +10,10 @@ browser:
   allowed_domains: ["127.0.0.1"]      # agent-browser --allowed-domains, and checked by the runner on navigate
   session: mockwebtrader              # agent-browser --session: isolated cookies / storage / tabs
   headed: false
+  # Saved login: `rpa_runner.py guides/mockwebtrader.yaml --login-browser` writes it (0600); runs replay the
+  # allowed_domains part of it. Default path: ~/.config/guide-server/browser-state/<session>.json
+  # state: ~/.config/guide-server/browser-state/mockwebtrader.json
+logged_out_when: login_form           # any abort while this is on screen is reported as auth_expired
 
 elements:
   logged_in:      { testid: account-badge }
