@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from .base import Abort, ClickResult, Driver, Match
+from .browser import BrowserDriver
 from .desktop import DesktopDriver
 
-DRIVERS: dict[str, type[Driver]] = {DesktopDriver.kind: DesktopDriver}
+DRIVERS: dict[str, type[Driver]] = {DesktopDriver.kind: DesktopDriver, BrowserDriver.kind: BrowserDriver}
 
 
 def make_driver(guide: dict) -> Driver:
@@ -14,4 +15,4 @@ def make_driver(guide: dict) -> Driver:
     return DRIVERS[kind](guide)
 
 
-__all__ = ["Abort", "ClickResult", "Driver", "Match", "DRIVERS", "make_driver"]
+__all__ = ["Abort", "BrowserDriver", "ClickResult", "DesktopDriver", "Driver", "Match", "DRIVERS", "make_driver"]

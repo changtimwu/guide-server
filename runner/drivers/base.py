@@ -70,9 +70,20 @@ class Driver(ABC):
     def screenshot(self, path: Path) -> bool:
         """Save a screenshot of the app; False if that wasn't possible."""
 
+    def value_of(self, m: Match) -> str | None:
+        """Current value (or text) of a found element, for verify / read."""
+        return m.value
+
+    def answer_dialog(self, accept: bool, text: str | None = None) -> ClickResult:
+        """Accept / dismiss a native dialog the driver can't reach as an element (browser JS dialogs)."""
+        raise Abort("guide_error", f"the '{self.kind}' driver has no native dialogs to answer")
+
     def current_url(self) -> str | None:
         """The page URL for web drivers; None where it doesn't apply."""
         return None
+
+    def close(self) -> None:
+        """Release resources (e.g. a browser session) when the server stops."""
 
     def check_locator(self, key: str, loc: dict) -> None:
         unknown = set(loc) - self.locator_keys

@@ -184,7 +184,7 @@ tool directly: it goes through a **driver**, chosen by the guide's `driver:` key
 | Driver | Status | Drives |
 |---|---|---|
 | `desktop` (default) | ✅ | Native apps through agent-desktop (OS accessibility tree) |
-| `browser` | planned ([#1](https://github.com/changtimwu/agent-desktop-exp/issues/1)) | Web apps through agent-browser |
+| `browser` | ✅ prototype ([#1](https://github.com/changtimwu/agent-desktop-exp/issues/1): login handling and new steps still to come) | Web apps through agent-browser (headless Chrome) |
 
 A driver implements a small interface (`runner/drivers/base.py`):
 
@@ -195,10 +195,73 @@ A driver implements a small interface (`runner/drivers/base.py`):
 | `set_value(match, value)` | Replace the element's value |
 | `dialog_text(surfaces)` | Text of the open dialog, for `verify_dialog_shows` |
 | `screenshot(path)` | Save an audit screenshot |
+| `value_of(match)` | Current value or text, for `verify` and `read` |
+| `answer_dialog(accept)` | Accept or dismiss a native JS dialog (browser only) |
 | `current_url()` | The page URL, for web drivers |
+| `close()` | Release the browser session when the server stops |
 
 It declares which locator keys it understands. Every element in a guide is checked against that list when the
 guide loads, so a guide using a key the driver doesn't support fails at startup, not in the middle of an order.
+
+### Browser driver
+
+A browser guide sets `driver: browser` and a `browser:` block. See `guides/mockwebtrader.yaml`, which drives the
+mock web page in `mock-web/`:
+
+```yaml
+app: MockWebTrader
+driver: browser
+browser:
+  start_url: "http://127.0.0.1:8799/"     # opened when the session has no page yet
+  allowed_domains: ["127.0.0.1"]          # agent-browser --allowed-domains
+  session: mockwebtrader                  # agent-browser --session (isolated cookies, storage and tabs)
+  headed: false
+elements:
+  symbol_box:     { testid: order-symbol }
+  buy_button:     { role: button, name: "買進", exact: true }
+  confirm_button: { surface: dialog, role: button, name: "確認送出", exact: true }
+  closed_alert:   { surface: dialog, text: "目前休市" }
+  any_js_dialog:  { surface: js_dialog }
+```
+
+```bash
+python3 -m http.server 8799 --bind 127.0.0.1 -d mock-web       # the mock page
+uv run runner/rpa_runner.py guides/mockwebtrader.yaml buy symbol=2330 qty=10 price=100 --dry-run
+```
+
+**Locator keys:**
+
+- `role`, `name` (or `label`), `exact`
+- `testid` (`data-testid`), `css`, `placeholder`
+- `text`, `value`, `within`, `pick`
+- `surface`:
+  - `page` (default)
+  - `dialog`: the open modal `<dialog>`
+  - `js_dialog`: a native `alert()` / `confirm()` / `prompt()`
+
+**How it finds elements.** agent-browser itself will silently pick one of several matches: `click <css>` takes
+the first, and `find role … --name` matches substrings. So the driver never lets it choose:
+
+- **Role / name lookups:** take a fresh `snapshot -i`, scoped with `-s` when a surface or `within` applies, and
+  read the refs printed in **that** snapshot. The JSON `refs` map accumulates across snapshots, so it can't be
+  used to list current elements.
+- **CSS / test id lookups:** `get count` first. Several matches count as ambiguous and are never acted on. A
+  single match that is hidden counts as absent, because `get count` also counts hidden elements.
+- **Text-only locators** (`text`, `js_dialog`) are presence checks for `precheck`, `wait` and `fail_if`. Clicking
+  one is a guide error.
+
+**Native JS dialogs.** The driver runs with `--no-auto-dialog`. A native dialog blocks every read on the page, so
+an unexpected `alert()` makes the run abort with `unexpected_state` instead of being clicked away.
+`answer_dialog()` exists for guides where a native `confirm()` is part of the flow; the matching guide step comes
+with the guide v2 work.
+
+**Login.** Log in using the guide's own session and flags. Changing `--allowed-domains` (or other launch
+settings) makes agent-browser relaunch the browser, which loses the login. Also, agent-browser does not allow
+`--allowed-domains` together with saved login state (`--state`, `--profile`, `--restore`). The planned login
+helper is tracked in [#1](https://github.com/changtimwu/agent-desktop-exp/issues/1).
+
+A browser run needs no unlocked screen and no visible window, and an order on the mock page takes about 0.5 s,
+compared with about 7 s through the desktop driver.
 
 ## Writing a guide
 
@@ -301,6 +364,24 @@ fake trading app driver, `tests/test_runner_core.py` (13 tests):
 - market-closed abort with cleanup;
 - commit-click errors, before and after the click;
 - guide load errors: unknown driver, unsupported locator key, bad `within`.
+
+**Browser driver:** `tests/test_browser_driver.py` (16 tests) runs `mock-web/` in real headless Chrome through
+agent-browser. It is skipped if agent-browser is not installed.
+- Lookups: test id, role/name, substring match → ambiguous while `exact` → one, hidden element → absent, several
+  CSS matches → not actionable.
+- Reading back flag-shaped input such as `--json`.
+- The modal dialog scope, a native `confirm()` as a surface that blocks every other lookup, and text-only
+  locators as presence checks.
+- The guide end to end: dry run, real buy, market closed (cleanup clicks 好), expired session, unexpected
+  `alert()` aborts, and a slow page is waited for.
+
+It passed 4 runs in a row, in about 10 s per run. Through the Guide Server over HTTPS:
+- `/actions` works;
+- a buy without a key gets 400;
+- a dry run cancels, with 2 audit screenshots;
+- a buy with key W1 places the order in 0.5 s;
+- retrying W1 replays it with no new order;
+- an over-limit request gets 422 and the key is released.
 
 **MockTrader:** run on macOS 26 with agent-desktop 1.4.0. All runs were headless. The whole table below was
 rerun after the driver refactor, with the same results.
@@ -430,7 +511,9 @@ and uploads.
 | Path | What |
 |---|---|
 | `runner/rpa_runner.py` | The runner core and Guide Server. Python, run with `uv run`; PyYAML comes from the inline script metadata |
-| `runner/drivers/` | `base.py`: driver interface, `Abort`, `Match`; `desktop.py`: the agent-desktop driver |
+| `runner/drivers/` | `base.py`: driver interface, `Abort`, `Match`; `desktop.py`: the agent-desktop driver; `browser.py`: the agent-browser driver |
+| `guides/mockwebtrader.yaml`, `mock-web/index.html` | Browser guide and the mock web trading page it drives: login, order form, a modal confirm, a decoy 買進說明 button, and test switches for market closed, native `confirm()`, slow response, surprise `alert()` and session expiry |
+| `tests/test_browser_driver.py` | Browser driver and guide tests in headless Chrome |
 | `tests/test_runner_core.py` | Runner core tests with a fake driver (no GUI) |
 | `guides/mocktrader.yaml` | Guide for MockTrader: `buy` and `read_orders` |
 | `mock-app/MockTrader.swift`, `mock-app/build.sh` | Mock AppKit order-entry app: symbol/qty/price, 買進, a 確認送出/取消 confirmation sheet, result label, history, and a 模擬休市 checkbox |

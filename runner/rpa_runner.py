@@ -238,7 +238,7 @@ class Runner:
             loc_matches = self.matches(arg["target"], params)
             if len(loc_matches) != 1:
                 raise Abort("verify_failed", f"'{arg['target']}' matched {len(loc_matches)}")
-            actual = (loc_matches[0].value or "").strip()
+            actual = (self.driver.value_of(loc_matches[0]) or "").strip()
             if "value_equals" in arg and actual != str(arg["value_equals"]):
                 raise Abort("verify_failed", f"'{arg['target']}' value {actual!r} != {arg['value_equals']!r}")
             if "value_contains" in arg and str(arg["value_contains"]) not in actual:
@@ -266,7 +266,7 @@ class Runner:
             return f"dialog shows {texts}"
         if verb == "read":
             found = self.matches(arg["target"], params)
-            val = (found[0].value or found[0].name) if found else None
+            val = (self.driver.value_of(found[0]) or found[0].name) if found else None
             return f"{arg['target']}={val!r}"
         raise Abort("guide_error", f"unknown step '{verb}'")
 

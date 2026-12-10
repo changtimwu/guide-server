@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>MockWebTrader</title>
+<style>
+  body { font: 15px system-ui, sans-serif; margin: 2rem; max-width: 34rem; }
+  label { display: block; margin: .4rem 0; }
+  input[type=text] { width: 8rem; }
+  #history li { font-family: ui-monospace, monospace; }
+  .muted { color: #666; font-size: 13px; }
+</style>
+</head>
+<body>
+<!-- Mock web trading page for testing the Guide Server's browser driver. No network, no real orders.
+     State lives in localStorage so it survives reloads; ?reset clears it. -->
+<header>
+  <h1>MockWebTrader</h1>
+  <p id="account" data-testid="account-badge" hidden>已登入 (模擬帳戶)</p>
+  <form id="login" hidden>
+    <label>帳號 <input type="text" name="user" autocomplete="off"></label>
+    <button type="submit">登入</button>
+  </form>
+</header>
+
+<main id="order-screen" hidden>
+  <h2>下單</h2>
+  <label>股票代號 <input type="text" id="symbol" data-testid="order-symbol"></label>
+  <label>數量 <input type="text" id="qty" data-testid="order-qty"></label>
+  <label>價格 <input type="text" id="price" data-testid="order-price"></label>
+  <button id="buy" data-testid="buy">買進</button>
+  <button id="help" type="button">買進說明</button>
+  <p id="result" data-testid="order-result" role="status"></p>
+
+  <h2>委託紀錄</h2>
+  <ol id="history" data-testid="order-history" aria-label="委託紀錄"></ol>
+
+  <fieldset>
+    <legend>測試開關</legend>
+    <label><input type="checkbox" id="sim-closed" data-testid="sim-market-closed"> 模擬休市</label>
+    <label><input type="checkbox" id="sim-native" data-testid="sim-native-confirm"> 用瀏覽器 confirm() 確認</label>
+    <label><input type="checkbox" id="sim-slow" data-testid="sim-slow"> 慢速回應 (1.5 秒)</label>
+    <label><input type="checkbox" id="sim-alert" data-testid="sim-alert"> 下單時跳出 alert()</label>
+    <button type="button" id="logout">登出 (模擬逾時)</button>
+  </fieldset>
+  <p class="muted">模擬環境：不連線、不會真的下單。</p>
+</main>
+
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <h3 id="confirm-title">確認委託</h3>
+  <p id="confirm-text"></p>
+  <button id="confirm-ok">確認送出</button>
+  <button id="confirm-cancel">取消</button>
+</dialog>
+
+<dialog id="closed" aria-labelledby="closed-title">
+  <h3 id="closed-title">無法下單</h3>
+  <p>目前休市</p>
+  <button id="closed-ok">好</button>
+</dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const store = {
+  get: (k, d) => JSON.parse(localStorage.getItem("mwt." + k) ?? JSON.stringify(d)),
+  set: (k, v) => localStorage.setItem("mwt." + k, JSON.stringify(v)),
+};
+if (new URLSearchParams(location.search).has("reset")) {
+  Object.keys(localStorage).filter((k) => k.startsWith("mwt.")).forEach((k) => localStorage.removeItem(k));
+}
+
+function render() {
+  const loggedIn = store.get("loggedIn", false);
+  $("account").hidden = !loggedIn;
+  $("login").hidden = loggedIn;
+  $("order-screen").hidden = !loggedIn;
+  $("history").replaceChildren(...store.get("orders", []).map((o) => {
+    const li = document.createElement("li");
+    li.textContent = `#${o.id} 買進 ${o.symbol} x${o.qty} @ ${o.price}`;
+    return li;
+  }));
+}
+
+$("login").addEventListener("submit", (e) => { e.preventDefault(); store.set("loggedIn", true); render(); });
+$("logout").addEventListener("click", () => { store.set("loggedIn", false); render(); });
+$("help").addEventListener("click", () => { $("result").textContent = "說明：輸入代號、數量、價格後按買進。"; });
+
+let pending = null;
+function place() {
+  const orders = store.get("orders", []);
+  const o = { id: orders.length + 1, ...pending };
+  orders.push(o);
+  store.set("orders", orders);
+  pending = null;
+  const done = () => { $("result").textContent = `委託成功 #${o.id}`; render(); };
+  $("sim-slow").checked ? setTimeout(done, 1500) : done();
+}
+
+$("buy").addEventListener("click", () => {
+  $("result").textContent = "";
+  if ($("sim-alert").checked) alert("系統公告：測試用 alert");
+  if ($("sim-closed").checked) { $("closed").showModal(); return; }
+  pending = { symbol: $("symbol").value.trim(), qty: $("qty").value.trim(), price: $("price").value.trim() };
+  const text = `買進 ${pending.symbol} 數量 ${pending.qty} 價格 ${pending.price}`;
+  if ($("sim-native").checked) {
+    if (confirm(`確認委託\n${text}`)) place(); else { pending = null; $("result").textContent = "已取消"; }
+    return;
+  }
+  $("confirm-text").textContent = text;
+  const show = () => $("confirm").showModal();
+  $("sim-slow").checked ? setTimeout(show, 1500) : show();
+});
+$("confirm-ok").addEventListener("click", () => { $("confirm").close(); place(); });
+$("confirm-cancel").addEventListener("click", () => { $("confirm").close(); pending = null; $("result").textContent = "已取消"; });
+$("closed-ok").addEventListener("click", () => $("closed").close());
+
+render();
+</script>
+</body>
+</html>

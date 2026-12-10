@@ -1,0 +1,61 @@
+# Guide for mock-web/index.html (MockWebTrader), driven through agent-browser.
+#   python3 -m http.server 8799 --bind 127.0.0.1 -d mock-web
+# Same shape as guides/mocktrader.yaml: only the driver and the element lookups differ.
+app: MockWebTrader
+driver: browser
+browser:
+  start_url: "http://127.0.0.1:8799/"
+  allowed_domains: ["127.0.0.1"]      # agent-browser --allowed-domains: nothing else is loaded or navigated to
+  session: mockwebtrader              # agent-browser --session: isolated cookies / storage / tabs
+  headed: false
+
+elements:
+  logged_in:      { testid: account-badge }
+  login_form:     { css: "form#login" }                      # shown when the session has expired
+  symbol_box:     { testid: order-symbol }
+  qty_box:        { role: textbox, name: "數量", exact: true }
+  price_box:      { role: textbox, name: "價格", exact: true }
+  buy_button:     { role: button, name: "買進", exact: true } # a decoy "買進說明" exists: exact is required
+  result_label:   { testid: order-result }
+  history:        { testid: order-history }
+  # the confirmation <dialog> (modal)
+  confirm_button: { surface: dialog, role: button, name: "確認送出", exact: true }
+  cancel_button:  { surface: dialog, role: button, name: "取消", exact: true }
+  # things that must never be silently ignored
+  closed_alert:   { surface: dialog, text: "目前休市" }
+  closed_ok:      { surface: dialog, role: button, name: "好", exact: true }
+  any_js_dialog:  { surface: js_dialog }                     # a native alert()/confirm() nobody expected
+  order_ok:       { testid: order-result, text: "委託成功" }
+
+actions:
+  buy:
+    params:
+      - { name: symbol, pattern: "[0-9A-Z]{1,6}" }
+      - { name: qty,    type: int,    min: 1, max: 5000 }
+      - { name: price,  type: number, min: 0.01, max: 10000 }
+    limits:
+      - { name: notional, max_product: ["{qty}", "{price}"], max: 2000000 }
+    steps:
+      - precheck:  { exists: [logged_in, buy_button], absent: [login_form, confirm_button, closed_alert, any_js_dialog] }
+      - set_value: { target: symbol_box, value: "{symbol}" }
+      - verify:    { target: symbol_box, value_equals: "{symbol}" }
+      - set_value: { target: qty_box, value: "{qty}" }
+      - verify:    { target: qty_box, value_equals: "{qty}" }
+      - set_value: { target: price_box, value: "{price}" }
+      - verify:    { target: price_box, value_equals: "{price}" }
+      - click:     { target: buy_button }
+      - wait:      { appears: confirm_button, timeout_ms: 5000, fail_if: [closed_alert, login_form] }
+      - verify_dialog_shows: ["{symbol}", "數量 {qty}", "價格 {price}"]
+      - click:     { target: confirm_button }
+        commit: true                                    # --dry-run stops right before this step
+      - wait:      { appears: order_ok, timeout_ms: 10000 }
+      - read:      { target: result_label }
+    on_abort:                                           # leave the page neutral, never place anything
+      - click_if_present: cancel_button
+      - click_if_present: closed_ok
+
+  read_orders:
+    params: []
+    steps:
+      - precheck: { exists: [logged_in], absent: [login_form] }
+      - read:     { target: history }
