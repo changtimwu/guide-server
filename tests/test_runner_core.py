@@ -64,6 +64,8 @@ class FakeTrader(Driver):
         elif m.ref == "ok":
             if self.fail_commit == "before":
                 raise Abort("action_failed", "injected")
+            if self.fail_commit == "not_sent":  # e.g. a browser ref went stale and couldn't be found again
+                raise Abort("element_missing", "injected", {"dispatched": False})
             self.orders.append(f"#{len(self.orders) + 1} 買進 {self.fields['order_symbol']}")
             self.result, self.sheet = f"委託成功 #{len(self.orders)}", None
             if self.fail_commit == "after":
@@ -131,6 +133,13 @@ def test_commit_error_counts_as_attempted_and_skips_cleanup(runner, when, orders
     res = runner.run("buy", BUY)
     assert not res.ok and res.commit_attempted and res.error["after_commit"]
     assert "cancel" not in runner.driver.clicks and len(runner.driver.orders) == orders
+
+
+def test_commit_the_driver_knows_was_not_sent_is_not_attempted(runner):
+    runner.driver.fail_commit = "not_sent"
+    res = runner.run("buy", BUY)
+    assert not res.ok and not res.commit_attempted and not res.error["after_commit"]
+    assert "cancel" in runner.driver.clicks and runner.driver.orders == []   # normal cleanup ran
 
 
 def test_unknown_driver_is_rejected():

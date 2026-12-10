@@ -253,6 +253,14 @@ the first, and `find role … --name` matches substrings. So the driver never le
   single match that is hidden counts as absent, because `get count` also counts hidden elements.
 - **Text-only locators** (`text`, `js_dialog`) are presence checks for `precheck`, `wait` and `fail_if`. Clicking
   one is a guide error.
+- **Re-rendered pages.** Every step finds its element fresh, but a page can still replace it between the lookup
+  and the action.
+  - For a ref from the latest snapshot, agent-browser acts on the one element with the same role and name.
+  - For an older ref, or when that fallback finds nothing, agent-browser does nothing and says so ("Unknown ref"
+    or "Could not locate element"). The driver then looks the element up once more with the guide's locator and
+    acts if exactly one matches.
+  - Otherwise the run aborts with `dispatched: false`. On a commit step this tells the runner nothing was sent, so
+    the run doesn't count as `after_commit`, cleanup runs, and the key is released.
 
 **Native JS dialogs.** The driver runs with `--no-auto-dialog`. A native dialog blocks every read on the page, so
 an unexpected `alert()` makes the run abort with `unexpected_state` instead of being clicked away.
@@ -415,17 +423,17 @@ early.
 ## Test results
 
 **Runner core, no GUI:** `uv run --with pyyaml --with pytest pytest tests/` runs the runner against an in-memory
-fake trading app driver, `tests/test_runner_core.py` (13 tests):
+fake trading app driver, `tests/test_runner_core.py` (14 tests):
 - real buy and dry run;
 - parameter and limit guards;
 - market-closed abort with cleanup;
-- commit-click errors, before and after the click;
+- commit-click errors, before and after the click, and one the driver knows was never sent;
 - guide load errors: unknown driver, unsupported locator key, bad `within`.
 
 **Guide checker, no GUI:** `tests/test_guide_schema.py` (36 tests). Both shipped guides are valid, every kind
 of problem is caught, and all problems are reported together.
 
-**Browser driver:** `tests/test_browser_driver.py` (31 tests) runs `mock-web/` in real headless Chrome through
+**Browser driver:** `tests/test_browser_driver.py` (36 tests) runs `mock-web/` in real headless Chrome through
 agent-browser. It is skipped if agent-browser is not installed.
 - Lookups: test id, role/name, substring match → ambiguous while `exact` → one, hidden element → absent, several
   CSS matches → not actionable.
@@ -450,22 +458,35 @@ agent-browser. It is skipped if agent-browser is not installed.
   - a closed browser gets the login again on the next run;
   - `--login-browser` (driven headless in the test) won't save until the login form is gone, saves `0600` in a
     `0700` folder, closes its window, and a run then works; `q` or end of input saves nothing.
+- Re-rendering and decoys (with the mock's 每次輸入後重建表單 switch, which swaps in a new copy of the order form
+  100 ms after typing stops):
+  - an old ref is looked up again and acted on (`re-found after a re-render`);
+  - a ref from the latest snapshot is redirected by agent-browser to the element with the same role and name;
+  - a ref whose element is gone → `element_missing` with `dispatched: false`;
+  - a whole buy on the re-rendering form succeeds;
+  - the 買進 button without `exact` → `element_ambiguous` (it also matches 買進說明), and nothing is clicked.
 
-All 80 tests passed. Through the Guide Server over HTTPS:
-- `/actions` works;
-- a buy without a key gets 400;
-- a dry run cancels, with 2 audit screenshots;
-- a buy with key W1 places the order in 0.5 s;
-- retrying W1 replays it with no new order;
-- an over-limit request gets 422 and the key is released.
+**Guide Server end to end:** `tests/test_guide_server_web.py` (13 tests). It starts real server processes with
+the browser guide and real headless Chrome. `tests/fault_serve.py` injects errors at the commit step. This is the
+matrix first run by hand on MockTrader:
+- auth: no or wrong token → 401; `/actions` shows `driver` and `origin`;
+- guards: no key or a malformed key → 400; over-limit, malformed or disallowed params → 422 before the page is
+  touched, key released;
+- a dry run cancels and places no order;
+- idempotency: K1 places one order; retrying K1 is replayed with no new order; K1 with other params →
+  `idempotency_key_reused`; `GET /runs/K1` → `completed`;
+- concurrency (slow page): the same key while it runs → 409 `in_progress`; another key → 409 busy, and released;
+  one order in total;
+- market closed → 422 `unexpected_state`, key released; the retry after reopening places the order;
+- logged out → 422 `auth_expired`, key released; after a new login is saved, the retry places the order;
+- commit-step errors, after or before the click: 422 `after_commit`, no cleanup, the retry is replayed, and the
+  order count is right (one, or none with the dialog left open);
+- server killed (SIGKILL) at the commit step: the dialog stays open and no order is placed. After a restart: 409
+  `outcome_unknown` and `interrupted`; then `--forget-key` and a retry place exactly one order;
+- HTTPS (plain HTTP to the TLS port fails) and mTLS (no client certificate → refused; with one → order placed);
+- SIGTERM closes the server's browser session; the token isn't in the log.
 
-Login through the Guide Server over HTTPS:
-- no browser runs until the first request;
-- `/actions` shows `driver: browser` and `origin`;
-- the first run replays the saved login and a buy (key M1) places order #1;
-- with the saved login replaced by a logged-out one, a buy (key M2) gets 422 `auth_expired`, with the key released;
-- after a new login is saved while the server runs, retrying M2 places order #2;
-- SIGTERM stops the server and closes its browser session.
+All 99 tests passed 3 runs in a row, in about 65 s per run.
 
 **MockTrader:** run on macOS 26 with agent-desktop 1.4.0. All runs were headless. The whole table below was
 rerun after the driver refactor, with the same results.
@@ -605,8 +626,9 @@ and uploads.
 |---|---|
 | `runner/rpa_runner.py` | The runner core and Guide Server. Python, run with `uv run`; PyYAML comes from the inline script metadata |
 | `runner/drivers/` | `base.py`: driver interface, `Abort`, `Match`; `desktop.py`: the agent-desktop driver; `browser.py`: the agent-browser driver and saved-login replay |
-| `guides/mockwebtrader.yaml`, `mock-web/index.html` | Browser guide and the mock web trading page it drives: login, order form with an order-type dropdown, a modal confirm, a decoy 買進說明 button, and test switches (kept across reloads) for market closed, native `confirm()`, slow response, surprise `alert()` and session expiry |
+| `guides/mockwebtrader.yaml`, `mock-web/index.html` | Browser guide and the mock web trading page it drives: login, order form with an order-type dropdown, a modal confirm, a decoy 買進說明 button, and test switches (kept across reloads) for market closed, native `confirm()`, slow response, surprise `alert()`, a form that re-renders itself, and session expiry |
 | `tests/test_browser_driver.py` | Browser driver and guide tests in headless Chrome |
+| `tests/test_guide_server_web.py`, `tests/fault_serve.py` | Guide Server end-to-end tests with the browser guide, and the launcher that injects commit-step faults |
 | `runner/guide_schema.py`, `tests/test_guide_schema.py` | The load-time guide check, and its tests |
 | `tests/test_runner_core.py` | Runner core tests with a fake driver (no GUI) |
 | `guides/mocktrader.yaml` | Guide for MockTrader: `buy` and `read_orders` |

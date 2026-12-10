@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -251,6 +252,66 @@ def test_press_enter_submits(drv):
     assert drv.press("Enter", box).detail == "pressed Enter"
     assert drv.find({"testid": "account-badge"})
 
+
+
+# ---- re-rendering pages and decoys (M5) -------------------------------------------------------------------------
+
+def wait_rebuilds(d: BrowserDriver, at_least: int) -> None:
+    for _ in range(50):
+        if int(d.run("eval", "Number(document.body.dataset.rebuilds || 0)").get("result") or 0) >= at_least:
+            return
+        time.sleep(0.05)
+    raise AssertionError("the form was not rebuilt")
+
+
+def test_stale_ref_is_found_again(drv):
+    toggle(drv, "sim-rerender")
+    buy = drv.find({"role": "button", "name": "買進", "exact": True})[0]
+    qty = drv.find({"testid": "order-qty"})[0]
+    drv.set_value(qty, "5")
+    wait_rebuilds(drv, 1)                               # both refs above now point at removed elements
+    drv.find({"testid": "order-symbol"})                # a newer snapshot: the old refs are now unknown
+    assert drv.value_of(qty) == "5"
+    res = drv.click(buy)
+    assert "re-found after a re-render" in res.detail
+    assert drv.find({"surface": "dialog", "role": "button", "name": "取消", "exact": True})
+
+
+def test_replaced_element_from_the_latest_snapshot_is_clicked_by_role_and_name(drv):
+    toggle(drv, "sim-rerender")
+    qty = drv.find({"testid": "order-qty"})[0]
+    buy = drv.find({"role": "button", "name": "買進", "exact": True})[0]   # latest snapshot
+    drv.set_value(qty, "5")
+    wait_rebuilds(drv, 1)
+    drv.click(buy)                                      # agent-browser's own same role + name fallback
+    assert drv.find({"surface": "dialog", "role": "button", "name": "取消", "exact": True})
+
+
+def test_stale_ref_that_is_gone_aborts_as_not_sent(drv):
+    toggle(drv, "sim-rerender")
+    helpbtn = drv.find({"role": "button", "name": "買進說明", "exact": True})[0]
+    drv.set_value(drv.find({"testid": "order-qty"})[0], "5")
+    wait_rebuilds(drv, 1)
+    drv.run("eval", "document.getElementById('help').remove(); 1")
+    with pytest.raises(Abort) as e:
+        drv.click(helpbtn)
+    assert e.value.reason == "element_missing" and e.value.data == {"dispatched": False}
+
+
+def test_guide_buy_on_a_form_that_keeps_re_rendering(runner, drv):
+    toggle(drv, "sim-rerender")
+    res = runner.run("buy", BUY)
+    assert res.ok, res.error
+    assert int(drv.run("eval", "Number(document.body.dataset.rebuilds || 0)")["result"]) >= 1
+    assert order_count(runner) == 1                     # (read_orders reloads the page)
+
+
+def test_decoy_without_exact_is_ambiguous(guide, drv):
+    g = {**guide, "elements": {**guide["elements"], "buy_button": {"role": "button", "name": "買進"}}}
+    res = r.Runner(g).run("buy", BUY)                   # same session as the fixture runner
+    assert res.error["reason"] == "element_ambiguous" and len(res.error["data"]) == 2
+    assert not res.error["after_commit"]
+    assert not drv.find({"surface": "dialog", "role": "button", "name": "取消", "exact": True})
 
 # ---- saved login (M4) ------------------------------------------------------------------------------------------
 

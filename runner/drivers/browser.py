@@ -8,6 +8,11 @@ How lookups work, and why (agent-browser 0.45 behaviour, see issue #1):
 - css / testid / placeholder locators: `get count` (hidden elements count too), then a scoped snapshot to see
   whether a single match is actually rendered, and to get its ref when it is interactive.
 - text-only locators are presence checks inside a scope (the open modal dialog, or the page); they can't be acted on.
+- Refs die when the page re-renders. For a ref from the latest snapshot, agent-browser itself acts on the one element
+  with the same role and name. For an older ref, or when that fallback finds nothing, it does nothing and says so
+  ("Unknown ref" / "Could not locate element"). The driver then looks the element up again with the guide's locator
+  and acts once more if exactly one matches; otherwise it aborts with `dispatched: False`, which tells the runner
+  nothing was sent (even on a commit step).
 - A native JS alert/confirm/prompt blocks every page read. It is visible as `surface: js_dialog`; any other lookup
   while one is open aborts with `unexpected_state` instead of guessing.
 
@@ -33,6 +38,9 @@ AGENT_BROWSER = os.environ.get("AGENT_BROWSER", "agent-browser")
 
 NOT_FOUND = ("did not match any element", "No accessibility node found", "Element not found")
 BLOCKED = re.compile(r"A JavaScript (\w+) dialog is blocking the page: \"(.*?)\"", re.S)
+# a ref from the latest snapshot whose element was replaced: agent-browser looks for the one element with the same
+# role and name, and says this (having done nothing) when there isn't one
+STALE_FALLBACK = re.compile(r"Could not locate element with role=")
 SNAP_LINE = re.compile(r'^\s*- (\S+)(?: "((?:[^"\\]|\\.)*)")?.*?\[[^\]]*\bref=(e\d+)')
 SURFACES = {"dialog": "dialog[open]", "page": None, "js_dialog": None}
 STATE_DIR = Path.home() / ".config" / "guide-server" / "browser-state"
@@ -51,6 +59,13 @@ def host_allowed(url: str, allowed: list[str]) -> bool:
 
 class _NotFound(Exception):
     pass
+
+
+class _Stale(Abort):
+    """The ref no longer exists (the page re-rendered). Nothing was dispatched."""
+
+    def __init__(self, detail: str):
+        super().__init__("element_stale", detail, {"dispatched": False})
 
 
 def _css_quote(v: str) -> str:
@@ -99,6 +114,8 @@ class BrowserDriver(Driver):
         if m := BLOCKED.search(err):
             raise Abort("unexpected_state", f"a JavaScript {m.group(1)} dialog is open: {m.group(2)[:200]!r}",
                         {"js_dialog": m.group(1)})
+        if "Unknown ref" in err or STALE_FALLBACK.search(err):
+            raise _Stale(f"{' '.join(args[:2])}: {err[:200]}")
         if any(s in err for s in NOT_FOUND):
             raise _NotFound(err)
         raise Abort("action_failed" if args and args[0] in ("click", "fill", "dialog", "select", "focus", "press")
@@ -233,6 +250,32 @@ class BrowserDriver(Driver):
             return ""
 
     def find(self, loc: dict, within: Match | None = None) -> list[Match]:
+        found = self._find(loc, within)
+        for m in found:  # remembered so a ref that went stale can be looked up again
+            m.raw.setdefault("loc", loc)
+            m.raw.setdefault("within", within)
+        return found
+
+    def _refind(self, m: Match) -> Match:
+        loc = m.raw.get("loc")
+        found = [x for x in self.find(loc, m.raw.get("within")) if x.raw.get("actionable")] if loc else []
+        if len(found) > 1 and loc.get("pick") in ("first", "last"):
+            found = [found[-1] if loc["pick"] == "last" else found[0]]
+        if len(found) != 1:
+            raise Abort("element_missing" if not found else "element_ambiguous",
+                        f"{m.ref} went stale (the page re-rendered) and looking it up again found {len(found)}",
+                        {"dispatched": False})
+        return found[0]
+
+    def _do(self, m: Match, verb: str, *rest: str) -> tuple[dict, bool]:
+        """Run `verb <ref> rest…`; if the ref went stale, look the element up again and try once more."""
+        try:
+            return self.run(verb, self._actionable(m), *rest), False
+        except _Stale:
+            pass
+        return self.run(verb, self._actionable(self._refind(m)), *rest), True
+
+    def _find(self, loc: dict, within: Match | None = None) -> list[Match]:
         self._start()
         if loc.get("surface") == "js_dialog":
             st = self.run("dialog", "status")
@@ -303,19 +346,24 @@ class BrowserDriver(Driver):
         return m.ref
 
     def click(self, m: Match) -> ClickResult:
-        data = self.run("click", self._actionable(m))
-        note = "; a JavaScript dialog opened" if data.get("dialogOpened") else ""
+        data, refound = self._do(m, "click")
+        note = ("; re-found after a re-render" if refound else "") + \
+               ("; a JavaScript dialog opened" if data.get("dialogOpened") else "")
         # agent-browser reports the click as dispatched, not its effect: the next step must prove it.
         return ClickResult(verified=False, detail=f"dispatched{note}")
 
     def set_value(self, m: Match, value: str) -> None:
-        self.run("fill", self._actionable(m), "--", value)
+        self._do(m, "fill", "--", value)
 
     def value_of(self, m: Match) -> str | None:
         if m.ref == "js_dialog" or not m.raw.get("actionable"):
             return m.value
         try:
-            v = self.run("get", "value", m.ref).get("value")
+            try:
+                v = self.run("get", "value", m.ref).get("value")
+            except _Stale:
+                m = self._refind(m)
+                v = self.run("get", "value", m.ref).get("value")
         except _NotFound:
             return None
         return v if v not in (None, "") else self._text(m.ref) or v
@@ -325,12 +373,12 @@ class BrowserDriver(Driver):
         self.run("open", url)
 
     def select(self, m: Match, value: str, by: str = "label") -> None:
-        self.run("select", self._actionable(m), "--by", by, "--", value)
+        self._do(m, "select", "--by", by, "--", value)
 
     def press(self, key: str, m: Match | None = None) -> ClickResult:
         self._start()
         if m is not None:
-            self.run("focus", self._actionable(m))
+            self._do(m, "focus")
         data = self.run("press", "--", key)
         note = "; a JavaScript dialog opened" if data.get("dialogOpened") else ""
         return ClickResult(verified=False, detail=f"pressed {key}{note}")

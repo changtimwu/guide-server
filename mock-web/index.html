@@ -25,6 +25,7 @@
 
 <main id="order-screen" hidden>
   <h2>下單</h2>
+  <div id="order-form">
   <label>股票代號 <input type="text" id="symbol" data-testid="order-symbol"></label>
   <label>數量 <input type="text" id="qty" data-testid="order-qty"></label>
   <label>價格 <input type="text" id="price" data-testid="order-price"></label>
@@ -35,6 +36,7 @@
   </label>
   <button id="buy" data-testid="buy">買進</button>
   <button id="help" type="button">買進說明</button>
+  </div>
   <p id="result" data-testid="order-result" role="status"></p>
 
   <h2>委託紀錄</h2>
@@ -46,6 +48,7 @@
     <label><input type="checkbox" id="sim-native" data-testid="sim-native-confirm"> 用瀏覽器 confirm() 確認</label>
     <label><input type="checkbox" id="sim-slow" data-testid="sim-slow"> 慢速回應 (1.5 秒)</label>
     <label><input type="checkbox" id="sim-alert" data-testid="sim-alert"> 下單時跳出 alert()</label>
+    <label><input type="checkbox" id="sim-rerender" data-testid="sim-rerender"> 每次輸入後重建表單 (新元素)</label>
     <button type="button" id="logout">登出 (模擬逾時)</button>
   </fieldset>
   <p class="muted">模擬環境：不連線、不會真的下單。</p>
@@ -88,7 +91,30 @@ function render() {
 
 $("login").addEventListener("submit", (e) => { e.preventDefault(); store.set("loggedIn", true); render(); });
 $("logout").addEventListener("click", () => { store.set("loggedIn", false); render(); });
-$("help").addEventListener("click", () => { $("result").textContent = "說明：輸入代號、數量、價格後按買進。"; });
+// Clicks are delegated, so the order form can be rebuilt with brand-new elements (like a framework re-render).
+document.addEventListener("click", (e) => {
+  if (e.target.closest("#help")) $("result").textContent = "說明：輸入代號、數量、價格後按買進。";
+  if (e.target.closest("#buy")) buy();
+});
+function rebuildForm() {
+  const old = $("order-form"), fresh = old.cloneNode(true);
+  const focused = document.activeElement && old.contains(document.activeElement) ? document.activeElement.id : null;
+  for (const id of ["symbol", "qty", "price", "type"]) fresh.querySelector("#" + id).value = old.querySelector("#" + id).value;
+  old.replaceWith(fresh);
+  if (focused) $(focused).focus();
+  rebuilds += 1;
+  document.body.dataset.rebuilds = rebuilds;
+}
+// sim-rerender: 100 ms after typing stops, the whole order form is replaced by new elements (values and focus kept),
+// so element refs taken before that point no longer exist.
+let rebuilds = 0, rebuildTimer = null;
+for (const ev of ["input", "change"]) {
+  document.addEventListener(ev, (e) => {
+    if (!$("sim-rerender").checked || !e.target.closest("#order-form")) return;
+    clearTimeout(rebuildTimer);
+    rebuildTimer = setTimeout(rebuildForm, 100);
+  });
+}
 
 let pending = null;
 function place() {
@@ -101,7 +127,7 @@ function place() {
   $("sim-slow").checked ? setTimeout(done, 1500) : done();
 }
 
-$("buy").addEventListener("click", () => {
+function buy() {
   $("result").textContent = "";
   if ($("sim-alert").checked) alert("系統公告：測試用 alert");
   if ($("sim-closed").checked) { $("closed").showModal(); return; }
@@ -116,13 +142,13 @@ $("buy").addEventListener("click", () => {
   $("confirm-text").textContent = text;
   const show = () => $("confirm").showModal();
   $("sim-slow").checked ? setTimeout(show, 1500) : show();
-});
+}
 $("confirm-ok").addEventListener("click", () => { $("confirm").close(); place(); });
 $("confirm-cancel").addEventListener("click", () => { $("confirm").close(); pending = null; $("result").textContent = "已取消"; });
 $("closed-ok").addEventListener("click", () => $("closed").close());
 
 // Test switches survive reloads (a guide's navigate step reloads the page).
-for (const id of ["sim-closed", "sim-native", "sim-slow", "sim-alert"]) {
+for (const id of ["sim-closed", "sim-native", "sim-slow", "sim-alert", "sim-rerender"]) {
   $(id).checked = store.get("switch." + id, false);
   $(id).addEventListener("change", () => store.set("switch." + id, $(id).checked));
 }

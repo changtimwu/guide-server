@@ -196,7 +196,12 @@ class Runner:
                 t0 = time.monotonic()
                 if commit:
                     result.commit_attempted = True  # from here on the outcome may be irreversible
-                detail = self.step(verb, arg, params, result, commit)
+                try:
+                    detail = self.step(verb, arg, params, result, commit)
+                except Abort as e:
+                    if commit and isinstance(e.data, dict) and e.data.get("dispatched") is False:
+                        result.commit_attempted = False  # the driver knows nothing was sent
+                    raise
                 result.steps.append({"i": i, "step": verb, "ok": True,
                                      "ms": int((time.monotonic() - t0) * 1000), **({"detail": detail} if detail else {})})
                 if commit:
