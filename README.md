@@ -290,14 +290,13 @@ Run on macOS 26 with agent-desktop 1.4.0 against MockTrader. All runs were headl
 | Storage | Idempotency DB and its WAL files are `0600` |
 | TLS | HTTPS with a trusted CA → 200 (by IP and as `localhost`); wrong token over HTTPS → 401; untrusted CA → client verify error; plain HTTP to the TLS port → reset; TLS 1.1 client → refused; a silent client holding a connection doesn't delay other requests; `0.0.0.0` bind allowed with TLS, still refused without; world-readable key, cert without key, and mismatched cert/key → refused at startup; no TLS flags → plain HTTP as before; token absent from logs |
 | mTLS | `--tls-client-ca`: no client certificate → `certificate required` alert; with client certificate → 200 |
+| Orders over HTTPS | Dry-run `buy` (no key) → 200, commit skipped, 取消 clicked; real `buy` with key H1 → 委託成功, one order added; retried H1 → replayed, no new order; `GET /runs/H1` → `completed`; real `buy` over mTLS with a client certificate (key H2) → 委託成功, one order added |
 
 ¹ These errors were injected with a test wrapper, because MockTrader never fails a click by itself.
 
 ## Known limits
 
 - A single shared token: no per-client tokens or rotation. TLS certificates are reloaded only on restart.
-- TLS was tested on the API calls; no order has been placed over HTTPS yet (MockTrader was off-screen during that
-  run). The order path itself is the same as over HTTP.
 - The runner assumes one app window; there is no `--window-id` selection yet.
 - Idempotency covers the Guide Server only, not the one-shot CLI.
 - After an error at the commit step, the app may be left with a dialog open. This is by design, until a person
