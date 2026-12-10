@@ -286,8 +286,9 @@ main control system. It runs one job at a time, because there is one desktop.
 
 | Endpoint | Does |
 |---|---|
-| `GET /actions` | Lists the guide's actions and their parameter rules |
-| `POST /run` | Body `{"action": "buy", "params": {...}, "dry_run": false}`. Returns the run result: **200** ok, **422** run failed or was rejected, **409** another run is in progress, **401** bad or missing token |
+| `GET /actions` | Lists the guide's actions, their parameter rules and `requires_idempotency_key` |
+| `POST /run` | Body `{"action": "buy", "params": {...}, "dry_run": false}`, plus an `Idempotency-Key` header (see below). Returns the run result: **200** ok, **422** run failed or was rejected, **409** busy or key in progress / outcome unknown, **400** key missing or malformed, **401** bad or missing token |
+| `GET /runs/<key>` | Status of an idempotency key (`in_progress`, `completed`, `interrupted`) and its stored result |
 
 Every request needs `Authorization: Bearer <token>`:
 
@@ -307,6 +308,38 @@ curl -s -H "Authorization: Bearer $TOKEN" -X POST 127.0.0.1:8765/run \
   -d '{"action":"buy","params":{"symbol":"2454","qty":"50","price":"1200"}}'
 ```
 
+#### Idempotency keys
+
+A trading request must never run twice just because the caller retried after a timeout or a dropped connection.
+`POST /run` therefore takes an `Idempotency-Key` header: a value the caller picks per logical order, such as its own
+order id or a UUID. It must be 1–255 printable ASCII characters with no spaces.
+
+- **Required** for any action that has a `commit: true` step, unless `dry_run` is set (400 otherwise).
+  `GET /actions` shows which actions need one. Read-only actions like `read_orders` don't.
+- **First use:** the server records the key as `in_progress` together with a fingerprint (SHA-256) of the action,
+  params and `dry_run`, then runs.
+- **Same key, same request, finished:** the stored response is replayed with the same status and body and an
+  `Idempotent-Replayed: true` header. The app is not touched.
+- **Same key, different request:** 422 `idempotency_key_reused`.
+- **Same key while it is still running:** 409 `in_progress`. Poll `GET /runs/<key>`.
+- **Failed before the commit step:** the key is released and the body says so. Retrying with the same key is safe
+  and runs again, e.g. after the market reopens.
+- **Failed at or after the commit step:** stored like a success and replayed, because the outcome may be
+  irreversible.
+- **Server stopped mid-run:** the key stays `in_progress` under a dead server instance. After a restart it reports
+  409 `outcome_unknown` (and `interrupted` from `GET /runs/<key>`) and is **never re-run automatically**. A person
+  checks the app (e.g. `read_orders`), then clears it:
+  `uv run runner/rpa_runner.py guides/mocktrader.yaml --forget-key <key>`.
+
+Keys live in SQLite at `--idem-db` (default `~/.local/state/guide-server/idempotency.sqlite3`, created `0600`), so they
+survive restarts. Completed keys are purged after `--idem-ttl-days` (default 30).
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: order-20261210-0001" \
+  -X POST 127.0.0.1:8765/run -d '{"action":"buy","params":{"symbol":"2454","qty":"50","price":"1200"}}'
+curl -s -H "Authorization: Bearer $TOKEN" 127.0.0.1:8765/runs/order-20261210-0001
+```
+
 **Guide step types:** `precheck` (`exists` / `absent`), `set_value`, `verify` (`value_equals` / `value_contains`),
 `click`, `wait` (`appears` / `gone`, with `timeout_ms` and `fail_if`), `verify_dialog_shows`, `read`. Mark the
 irreversible step with `commit: true`. `on_abort` lists `click_if_present` cleanup steps.
@@ -323,7 +356,8 @@ match aborts).
   dialog.
 - The commit step is never retried. Success has to be proven by the next `wait` (e.g. 委託成功 appears).
 - An unexpected state, such as a `fail_if` element appearing, aborts the run. `on_abort` then cleans up, unless the
-  commit already happened (`after_commit: true` means a person must check).
+  commit step was attempted. `after_commit: true` means the commit click was at least attempted, even if it errored,
+  so a person must check.
 - `requires.headed: true` in a guide switches to physical input (`--headed`, and `type` instead of `set-value`).
 
 **Test results** (macOS, agent-desktop 1.4.0, MockTrader, all headless):
@@ -335,12 +369,14 @@ match aborts).
 | Real buy | 確認送出 `delivered_verified`, 委託成功 #1 seen, history `#1 買進 2330 x1000 @ 1050`. About 7 s end to end. |
 | Market closed (模擬休市 on) | Aborted with `unexpected_state` (`closed_alert` appeared), cleanup clicked 好, nothing ordered |
 | Guide Server | `GET /actions`, `POST /run` → order #2, over-limit request → 422 |
+| Idempotency, with MockTrader | Key K1 → order placed; retry K1 → replayed (`Idempotent-Replayed: true`), order count unchanged; K1 with other params → 422 `idempotency_key_reused`; K2 while market closed → 422 and key released, retry K2 after reopening → order placed; second K3 while K3 running → 409 `in_progress`, K3 ran once |
+| Idempotency, no GUI | No key on `buy` → 400; malformed key → 400; `read_orders` without key accepted; key left `in_progress` by a dead server → 409 `outcome_unknown`, `GET /runs` says `interrupted`; `--forget-key` clears it; DB and WAL files `0600` |
 | Guide Server auth | No header, wrong token, or `Basic` scheme → 401 with `WWW-Authenticate`; correct token → 200; `$GUIDE_SERVER_TOKEN` honoured; token file created `0600`; world-readable file, short token and `0.0.0.0` bind refused at startup; token absent from logs |
 
 **Known limits of the prototype:** the Guide Server speaks plain HTTP (no TLS) and has a single shared token (no
 per-client tokens or rotation); one app window assumed (no `--window-id`
-selection yet); `wait` polls `find` every 300 ms; no idempotency key, so the caller must not resend a request whose
-outcome is unknown. Check `read_orders` first.
+selection yet); `wait` polls `find` every 300 ms; idempotency covers the Guide Server only (the one-shot CLI has no
+key); a crash mid-run was simulated in the database rather than by killing a live run.
 
 **Gotcha found while testing:** agent-desktop sees no app windows while the **screen is locked**
 (`list-windows` shows `accessible: false` for every window, even Finder's). An unattended runner needs an unlocked

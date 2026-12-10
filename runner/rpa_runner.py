@@ -17,16 +17,20 @@ element fresh, acts, and verifies. Anything unexpected aborts; nothing is ever i
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import ipaddress
 import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import threading
+import urllib.parse
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -134,6 +138,7 @@ class RunResult:
     steps: list[dict] = field(default_factory=list)
     error: dict | None = None
     committed: bool = False
+    commit_attempted: bool = False
     audit: list[str] = field(default_factory=list)
 
 
@@ -257,6 +262,8 @@ class Runner:
                     result.ok = True
                     return result
                 t0 = time.monotonic()
+                if commit:
+                    result.commit_attempted = True  # from here on the outcome may be irreversible
                 detail = self.step(verb, arg, params, result, commit)
                 result.steps.append({"i": i, "step": verb, "ok": True,
                                      "ms": int((time.monotonic() - t0) * 1000), **({"detail": detail} if detail else {})})
@@ -265,12 +272,12 @@ class Runner:
             result.ok = True
         except Abort as e:
             result.error = {"reason": e.reason, "detail": e.detail, "data": e.data,
-                            "after_commit": result.committed}
+                            "after_commit": result.commit_attempted}
             touched_ui = bool(result.steps)
             result.steps.append({"step": "ABORT", "ok": False, "reason": e.reason, "detail": e.detail})
             if touched_ui:
                 self.screenshot("abort", result)
-                if not result.committed:
+                if not result.commit_attempted:
                     self._abort_cleanup(action, params, result)
         return result
 
@@ -370,7 +377,87 @@ def load_or_create_token(token_file: Path) -> tuple[str, str]:
     return tok, f"{token_file} (newly created)"
 
 
-def serve(runner: Runner, addr: str, token: str, token_source: str, allow_remote: bool) -> None:
+KEY_RE = re.compile(r"[\x21-\x7e]{1,255}")  # printable ASCII, no spaces
+
+
+def has_commit_step(action: dict) -> bool:
+    return any(isinstance(st, dict) and st.get("commit") for st in action.get("steps", []))
+
+
+class IdempotencyStore:
+    """Persistent Idempotency-Key records (SQLite), so a retried request never repeats an order.
+
+    status: in_progress (a run owns the key) or completed (stored response is replayed).
+    A key left in_progress by a previous server process means the run was interrupted and its outcome is
+    unknown: it is never re-run automatically; a person checks the app and clears it with --forget-key.
+    """
+
+    def __init__(self, path: Path, ttl_days: float):
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not path.exists():
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))  # stored results are sensitive
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS idem (
+            key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL, instance TEXT NOT NULL,
+            http_status INTEGER, body TEXT, created REAL NOT NULL, updated REAL NOT NULL)""")
+        self.db.execute("DELETE FROM idem WHERE status = 'completed' AND updated < ?",
+                        (time.time() - ttl_days * 86400,))
+        self.instance = uuid.uuid4().hex
+        self.mu = threading.Lock()
+        self.path = path
+
+    @staticmethod
+    def fingerprint(action: str, params: dict, dry_run: bool) -> str:
+        canon = json.dumps({"action": action, "params": {k: str(v) for k, v in params.items()},
+                            "dry_run": dry_run}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(canon.encode()).hexdigest()
+
+    def claim(self, key: str, fp: str) -> tuple[str, dict | None]:
+        """Returns ("claimed", None) if this request now owns the key, else (verdict, stored row)."""
+        now = time.time()
+        with self.mu:
+            row = self.db.execute("SELECT fingerprint, status, instance, http_status, body, created FROM idem "
+                                  "WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                self.db.execute("INSERT INTO idem VALUES (?, ?, 'in_progress', ?, NULL, NULL, ?, ?)",
+                                (key, fp, self.instance, now, now))
+                return "claimed", None
+        fingerprint, status, instance, http_status, body, created = row
+        info = {"status": status, "http_status": http_status, "body": json.loads(body) if body else None,
+                "created": datetime.fromtimestamp(created).isoformat(timespec="seconds")}
+        if fingerprint != fp:
+            return "mismatch", info
+        if status == "completed":
+            return "replay", info
+        return ("in_progress" if instance == self.instance else "interrupted"), info
+
+    def complete(self, key: str, http_status: int, body: dict) -> None:
+        with self.mu:
+            self.db.execute("UPDATE idem SET status = 'completed', http_status = ?, body = ?, updated = ? "
+                            "WHERE key = ?", (http_status, json.dumps(body, ensure_ascii=False, default=str),
+                                              time.time(), key))
+
+    def release(self, key: str) -> None:
+        with self.mu:
+            self.db.execute("DELETE FROM idem WHERE key = ?", (key,))
+
+    def lookup(self, key: str) -> dict | None:
+        row = self.db.execute("SELECT status, instance, http_status, body, created, updated FROM idem "
+                              "WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        status, instance, http_status, body, created, updated = row
+        if status == "in_progress" and instance != self.instance:
+            status = "interrupted"
+        return {"key": key, "status": status, "http_status": http_status,
+                "result": json.loads(body) if body else None,
+                "created": datetime.fromtimestamp(created).isoformat(timespec="seconds"),
+                "updated": datetime.fromtimestamp(updated).isoformat(timespec="seconds")}
+
+
+def serve(runner: Runner, addr: str, token: str, token_source: str, allow_remote: bool,
+          idem: IdempotencyStore) -> None:
     """Guide Server: a token-protected local HTTP API that runs guide actions for a control system."""
     host, port = addr.rsplit(":", 1)
     try:
@@ -406,8 +493,13 @@ def serve(runner: Runner, addr: str, token: str, token_source: str, allow_remote
             if not self._authorized():
                 return
             if self.path == "/actions":
-                acts = {k: v.get("params", []) for k, v in runner.guide.get("actions", {}).items()}
+                acts = {k: {"params": v.get("params", []), "requires_idempotency_key": has_commit_step(v)}
+                        for k, v in runner.guide.get("actions", {}).items()}
                 return self._send(200, {"app": runner.guide["app"], "actions": acts})
+            if self.path.startswith("/runs/"):
+                key = urllib.parse.unquote(self.path[len("/runs/"):])
+                rec = idem.lookup(key) if KEY_RE.fullmatch(key) else None
+                return self._send(200, rec) if rec else self._send(404, {"error": "unknown idempotency key"})
             self._send(404, {"error": "not found"})
 
         def do_POST(self) -> None:
@@ -419,19 +511,61 @@ def serve(runner: Runner, addr: str, token: str, token_source: str, allow_remote
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
             except json.JSONDecodeError:
                 return self._send(400, {"error": "bad json"})
+            action, params, dry_run = req.get("action", ""), req.get("params", {}) or {}, bool(req.get("dry_run"))
+            if not isinstance(params, dict):
+                return self._send(400, {"error": "params must be an object"})
+            key = self.headers.get("Idempotency-Key")
+            act = runner.guide.get("actions", {}).get(action)
+            if key is None:
+                if act and has_commit_step(act) and not dry_run:
+                    return self._send(400, {"error": "idempotency_key_required",
+                                            "detail": f"'{action}' has a commit step; send an Idempotency-Key header"})
+                return self._run_and_send(action, params, dry_run, None)
+            if not KEY_RE.fullmatch(key):
+                return self._send(400, {"error": "bad idempotency key", "detail": "1-255 printable ASCII, no spaces"})
+
+            verdict, info = idem.claim(key, idem.fingerprint(action, params, dry_run))
+            hdr = {"Idempotency-Key": key}
+            if verdict == "replay":
+                return self._send(info["http_status"], info["body"], {**hdr, "Idempotent-Replayed": "true"})
+            if verdict == "mismatch":
+                return self._send(422, {"error": "idempotency_key_reused",
+                                        "detail": "this key was used for a different request"}, hdr)
+            if verdict == "in_progress":
+                return self._send(409, {"error": "in_progress", "detail": "a run with this key is still running; "
+                                        f"poll GET /runs/{key}"}, hdr)
+            if verdict == "interrupted":
+                return self._send(409, {"error": "outcome_unknown",
+                                        "detail": "a previous attempt with this key was interrupted (server stopped); "
+                                        "it will not be re-run. Check the app (e.g. read_orders), then clear the key "
+                                        "with --forget-key."}, hdr)
+            self._run_and_send(action, params, dry_run, key)
+
+        def _run_and_send(self, action: str, params: dict, dry_run: bool, key: str | None) -> None:
             if not lock.acquire(blocking=False):
+                if key:
+                    idem.release(key)  # nothing ran; the caller may retry with the same key
                 return self._send(409, {"error": "busy: another run is in progress"})
             try:
-                res = runner.run(req.get("action", ""), req.get("params", {}), bool(req.get("dry_run")))
-            finally:
+                res = runner.run(action, params, dry_run)
+            except BaseException:
                 lock.release()
-            self._send(200 if res.ok else 422, res.__dict__)
+                raise  # key stays in_progress -> reported as outcome_unknown, never re-run blindly
+            lock.release()
+            code, body = (200 if res.ok else 422), res.__dict__
+            if key:
+                if not res.ok and not res.commit_attempted:
+                    idem.release(key)  # failed before any irreversible step: safe to retry with the same key
+                    body = {**body, "idempotency": "released: failed before commit, retry with the same key is safe"}
+                else:
+                    idem.complete(key, code, body)
+            self._send(code, body, {"Idempotency-Key": key} if key else None)
 
         def log_message(self, fmt: str, *a: Any) -> None:
             sys.stderr.write(f"[{datetime.now():%H:%M:%S}] {fmt % a}\n")
 
     print(f"Guide Server: serving {runner.guide['app']} guide on http://{host}:{port}  (POST /run, GET /actions)\n"
-          f"auth: Bearer token from {token_source}", file=sys.stderr)
+          f"auth: Bearer token from {token_source}\nidempotency store: {idem.path}", file=sys.stderr)
     ThreadingHTTPServer((host, int(port)), H).serve_forever()
 
 
@@ -447,15 +581,29 @@ def main() -> None:
     ap.add_argument("--serve", metavar="HOST:PORT", help="run the Guide Server (HTTP API) instead (bind to 127.0.0.1)")
     ap.add_argument("--token-file", type=Path, default=Path.home() / ".config" / "guide-server" / "token",
                     help="bearer token for the Guide Server (created 0600 if missing; $GUIDE_SERVER_TOKEN overrides)")
+    state = Path.home() / ".local" / "state" / "guide-server"
+    ap.add_argument("--idem-db", type=Path, default=state / "idempotency.sqlite3",
+                    help="Idempotency-Key store for the Guide Server")
+    ap.add_argument("--idem-ttl-days", type=float, default=30, help="forget completed keys after this many days")
+    ap.add_argument("--forget-key", metavar="KEY",
+                    help="delete one idempotency record (after checking the app by hand) and exit")
     ap.add_argument("--allow-remote", action="store_true",
                     help="allow --serve on a non-loopback address (only behind TLS / an SSH tunnel)")
     a = ap.parse_args()
 
+    if a.forget_key:
+        store = IdempotencyStore(a.idem_db, a.idem_ttl_days)
+        rec = store.lookup(a.forget_key)
+        if not rec:
+            sys.exit(f"no record for key {a.forget_key!r} in {a.idem_db}")
+        store.release(a.forget_key)
+        print(json.dumps({"forgot": a.forget_key, "was": rec["status"]}, ensure_ascii=False))
+        return
     runner = Runner(load_guide(a.guide), None if a.no_audit else a.audit_dir)
     runner.ad.trace = a.trace
     if a.serve:
         token, source = load_or_create_token(a.token_file)
-        return serve(runner, a.serve, token, source, a.allow_remote)
+        return serve(runner, a.serve, token, source, a.allow_remote, IdempotencyStore(a.idem_db, a.idem_ttl_days))
     if not a.action:
         ap.error("action is required unless --serve")
     params = dict(p.split("=", 1) for p in a.params)
