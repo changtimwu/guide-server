@@ -371,16 +371,17 @@ match aborts).
 | Guide Server | `GET /actions`, `POST /run` → order #2, over-limit request → 422 |
 | Idempotency, with MockTrader | Key K1 → order placed; retry K1 → replayed (`Idempotent-Replayed: true`), order count unchanged; K1 with other params → 422 `idempotency_key_reused`; K2 while market closed → 422 and key released, retry K2 after reopening → order placed; second K3 while K3 running → 409 `in_progress`, K3 ran once |
 | Idempotency, no GUI | No key on `buy` → 400; malformed key → 400; `read_orders` without key accepted; key left `in_progress` by a dead server → 409 `outcome_unknown`, `GET /runs` says `interrupted`; `--forget-key` clears it; DB and WAL files `0600` |
+| Idempotency, failure paths (MockTrader) | Dry-run `buy` without a key → 200, commit skipped, 取消 clicked; server **SIGKILLed** while K5 sat at the confirm sheet → client connection dropped, sheet left open, no order; after restart K5 → 409 `outcome_unknown`, `GET /runs/K5` → `interrupted`; operator cancels the sheet, `--forget-key K5`, retry K5 → order placed once; commit click made to report an error *after* clicking (K6) → 422 with `after_commit: true`, no cleanup, one order, retry K6 replayed, no second order; commit click made to error *before* clicking (K7) → same 422, cleanup skipped so the sheet stays open for a person to check, no order, retry replayed |
 | Guide Server auth | No header, wrong token, or `Basic` scheme → 401 with `WWW-Authenticate`; correct token → 200; `$GUIDE_SERVER_TOKEN` honoured; token file created `0600`; world-readable file, short token and `0.0.0.0` bind refused at startup; token absent from logs |
 
 **Known limits of the prototype:** the Guide Server speaks plain HTTP (no TLS) and has a single shared token (no
 per-client tokens or rotation); one app window assumed (no `--window-id`
 selection yet); `wait` polls `find` every 300 ms; idempotency covers the Guide Server only (the one-shot CLI has no
-key); a crash mid-run was simulated in the database rather than by killing a live run.
+key); the commit-click errors were injected with a test wrapper (MockTrader never fails a click by itself); after an error at the commit step the app may be left with a dialog open, by design, until a person checks it.
 
 **Gotcha found while testing:** agent-desktop sees no app windows while the **screen is locked**
 (`list-windows` shows `accessible: false` for every window, even Finder's). An unattended runner needs an unlocked
-session, e.g. a dedicated machine or an `agent-desktop sandbox` VM.
+session, e.g. a dedicated machine or an `agent-desktop sandbox` VM. The same symptom (`WINDOW_NOT_FOUND`, windows listed with `visible: false`) appears when the app's window is on **another Space**; activating the app (`open -a MockTrader`) brings it back.
 
 ## Privacy
 
