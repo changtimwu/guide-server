@@ -1,16 +1,17 @@
-# Guide Server: deterministic desktop RPA on top of agent-desktop
+# Guide Server: deterministic RPA for desktop and web apps
 
-The **Guide Server** lets a control system run fixed actions in a native desktop app, such as
+The **Guide Server** lets a control system run fixed actions in a native desktop app or a web app, such as
 `buy 2330 x1000 @ 1050` in a trading app, **without an LLM at runtime**.
 
-- An LLM explores the app **once**, using [vercel-labs/agent-desktop](https://github.com/vercel-labs/agent-desktop),
-  and writes a **guide**: a YAML file that says how to find each control and which steps make up each action.
+- An LLM explores the app **once** and writes a **guide**: a YAML file that says how to find each control and which
+  steps make up each action. It uses [vercel-labs/agent-desktop](https://github.com/vercel-labs/agent-desktop) for
+  desktop apps and [vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser) for web apps.
 - A person reviews and approves the guide.
 - The Guide Server then replays it deterministically for every request. Each step finds the element fresh, acts on
   it, and checks the result.
 
 ```
- ONE-TIME (LLM + agent-desktop)                 RUNTIME (no LLM)
+ ONE-TIME (LLM + agent-desktop/-browser)        RUNTIME (no LLM)
  ───────────────────────────────                ─────────────────────────────────────────────
  LLM explores the app:                          control system
   snapshot / find / trial runs                     │  POST /run  {"action":"buy", "params":{…}}
@@ -19,15 +20,17 @@ The **Guide Server** lets a control system run fixed actions in a native desktop
         ▼                                       Guide Server  (runner/rpa_runner.py --serve)
  guides/<app>.yaml  ◄── human reviews            checks params and limits → for each step:
  (element lookups + steps + checks)              find element → act → verify
-                                                   │  driver: shells out to agent-desktop
+                                                   │  driver: agent-desktop  or  agent-browser
                                                    ▼
-                                                desktop app (accessibility tree, no screenshots)
+                                                desktop app (accessibility tree)  or  web page (Chrome)
 ```
 
-The prototype is tested end to end against **MockTrader**, a mock AppKit trading app in this repo. It has no network
-and places no real orders.
+The prototype is tested end to end against two mock trading apps in this repo: **MockTrader** (AppKit) and
+**MockWebTrader** (one HTML page). Neither has a network backend or places real orders.
 
 ## Quick start
+
+### Desktop app (MockTrader)
 
 Needs: macOS, `agent-desktop` (`npm install -g agent-desktop`), [uv](https://docs.astral.sh/uv/) and Swift. The
 terminal needs **Accessibility** permission, plus **Screen Recording** for audit screenshots.
@@ -63,6 +66,30 @@ uv run runner/rpa_runner.py guides/mocktrader.yaml buy symbol=2330 qty=1000 pric
 uv run runner/rpa_runner.py guides/mocktrader.yaml read_orders
 ```
 
+### Web app (MockWebTrader)
+
+Needs [uv](https://docs.astral.sh/uv/) and agent-browser. It runs headless, so it needs no Accessibility
+permission and no unlocked screen.
+
+```bash
+npm install -g agent-browser          # or: brew install agent-browser
+agent-browser install                 # downloads Chrome for Testing (first time only)
+
+python3 -m http.server 8799 --bind 127.0.0.1 -d mock-web     # the mock page, in its own terminal
+
+# log in once, in a browser window: type any 帳號, click 登入, then press Enter in the terminal
+uv run runner/rpa_runner.py guides/mockwebtrader.yaml --login-browser
+
+uv run runner/rpa_runner.py guides/mockwebtrader.yaml --serve 127.0.0.1:8766
+
+TOKEN=$(cat ~/.config/guide-server/token)
+curl -s -H "Authorization: Bearer $TOKEN" -X POST 127.0.0.1:8766/run \
+  -d '{"action":"buy","params":{"symbol":"2330","qty":"10","price":"100","order_type":"限價"},"dry_run":true}'
+```
+
+The API, token, idempotency keys and TLS are the same for both. See [Browser driver](#browser-driver) for how the
+login is saved and replayed, and [Runbook: web logins](#runbook-web-logins) for day-to-day operation.
+
 ## API
 
 | Endpoint | Does |
@@ -91,7 +118,7 @@ The run result is JSON with these fields:
 - `audit`: screenshot paths under `runs/`.
 
 `after_commit: true` means the irreversible click was at least attempted, so **a person must check the app**. The
-server runs one job at a time, because there is one desktop.
+server runs one job at a time: there is one desktop, and one browser session per guide.
 
 ### Authentication
 
@@ -299,6 +326,42 @@ uv run runner/rpa_runner.py guides/mockwebtrader.yaml --login-browser
 A browser run needs no unlocked screen and no visible window, and an order on the mock page takes about 0.5 s,
 compared with about 7 s through the desktop driver.
 
+### Runbook: web logins
+
+**First login.** On a machine with a display, run `rpa_runner.py <guide> --login-browser`, log in (including any
+2FA) and press Enter. It prints where it saved the login and how many cookies and origins will be replayed.
+
+- `warning: nothing in this login is within allowed_domains` means the site keeps its login on a host the guide
+  doesn't allow. Find that host and add it to `allowed_domains`.
+- The helper refuses to save while `logged_out_when` is still on screen. Fix the element if it also matches the
+  logged-in page.
+
+**Check it.** Dry-run an action. `"ok": true` with the confirmation screen in `runs/` means the login works.
+
+**When the login expires**, runs fail with 422 `auth_expired` and the idempotency key is released. Nothing was
+committed. Run `--login-browser` again; the running server picks up the new file on its next run, with no
+restart. Then retry with the **same** key.
+
+**A server with no display.** Log in on another machine with the same guide and copy the file over, keeping it
+private:
+
+```bash
+ssh server 'mkdir -p -m 700 ~/.config/guide-server/browser-state'
+scp ~/.config/guide-server/browser-state/mockwebtrader.json server:.config/guide-server/browser-state/
+ssh server 'chmod 600 ~/.config/guide-server/browser-state/mockwebtrader.json'
+```
+
+Some sites tie a login to the IP address or device, so that copy may be refused. Then log in on the server itself,
+through a remote desktop session.
+
+**Revoke it.** Log out in the app or the site's session list, if it has one, which ends the session on the server
+side. Then delete the file and stop the Guide Server, which closes its browser. Deleting the file alone isn't
+enough while the server runs, because its browser still holds the cookies.
+
+**Treat the file as a password.** It is `0600` in a `0700` folder, outside the repo. Don't commit it, attach it
+to issues or put it in backups that others can read. A login file readable by other users is refused with
+`auth_state_error`.
+
 ## Writing a guide
 
 A guide stores **how to find elements, never refs**. agent-desktop refs (`@snap:e5`) belong to one snapshot and go
@@ -374,6 +437,49 @@ actions:
 
 **Guide versions.** Desktop guides need no `version`. Browser guides use `version: 2` with `driver: browser`.
 
+### Guide reference
+
+Top-level keys:
+
+| Key | Drivers | Meaning |
+|---|---|---|
+| `version` | all | `2` for guides that use browser steps; omit for desktop guides |
+| `app` | all | App name. The desktop driver finds the app by it; elsewhere it is a label |
+| `driver` | all | `desktop` (default) or `browser` |
+| `requires` | desktop | `headed: true` switches to physical input |
+| `browser` | browser | Session settings, below |
+| `logged_out_when` | all | An element that shows only when logged out. An abort before the commit step while it shows becomes `auth_expired` |
+| `elements` | all | Named lookups, used by name in steps |
+| `actions` | all | `<name>: {params, limits, steps, on_abort}` |
+
+`browser:` keys:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `start_url` | required | Opened when the session has no page yet, and by `navigate: start`. Must be inside `allowed_domains` |
+| `allowed_domains` | no limit | Hosts the browser may load (agent-browser `--allowed-domains`); `*.example.com` covers subdomains. Also limits which parts of the saved login are replayed. Always set it for real apps |
+| `session` | app name | agent-browser `--session`: its own cookies, storage and tabs |
+| `headed` | `false` | Show the browser window during runs |
+| `state` | `~/.config/guide-server/browser-state/<session>.json` | The saved login file |
+
+Parameters (`params:` entries): `name`, and any of `pattern` (full-match regex), `type: int|number`, `min`, `max`,
+`allowed` (a list). Every parameter is required. Limits: `{name, max_product: ["{a}", "{b}"], max}`.
+
+Lookup keys per driver:
+
+| Key | desktop | browser | Meaning |
+|---|---|---|---|
+| `role`, `name`, `exact` | ✅ | ✅ | Accessibility role and name. Without `exact`, `name` matches a substring |
+| `native_id` | ✅ | | An id the developer assigned (AX identifier) |
+| `testid`, `css`, `placeholder` | | ✅ | `data-testid`, a CSS selector, a placeholder text |
+| `label` | | ✅ | Same as `name` |
+| `text`, `value` | ✅ | ✅ | Filter on the element's text or value. In the browser, an element with only `text` is a presence check |
+| `states` | ✅ | | e.g. `[enabled]` |
+| `window_id` | ✅ | | One window of the app |
+| `surface` | `window` (default), `sheet`, `alert`, `menu`, `popover`, … | `page` (default), `dialog`, `js_dialog` | Where to look |
+| `within` | ✅ | ✅ (the outer element must use `css`, `testid` or `placeholder`) | Only inside another named element |
+| `pick` | ✅ | ✅ | `first` or `last`, when duplicates are expected |
+
 **Checked when the guide loads** (`runner/guide_schema.py`). Before the server starts, the checker reports every
 problem at once:
 - unknown keys or steps;
@@ -392,15 +498,16 @@ guides/bad.yaml: 3 problem(s):
   - action 'buy' step 8 (clik): unknown step (known: ['click', 'dialog', 'navigate', ...])
 ```
 
-**Lookup keys:** `role`, `name`, `native_id`, `text`, `value`, `surface`, `exact`, `states`, `within`, and
-`pick: first|last`. Use `pick` only when duplicates are expected; otherwise more than one match aborts the run.
+Use `pick` only when duplicates are expected; otherwise more than one match aborts the run.
 
 `requires.headed: true` switches the runner to physical input. Some apps need it because their buttons don't accept
 a background press (see WeChat below). The app then takes the foreground, so run it on a dedicated machine.
 
-**How to produce a guide:** have an LLM agent with agent-desktop run `snapshot -i` and `find` on the target screens
-(using a paper or simulated account) and try each step. It writes the YAML, a person reviews it, and you dry-run it.
-After app updates, redo the exploration. Keep guides in version control, and run a daily dry run to catch breakage
+**How to produce a guide:** have an LLM agent run `snapshot -i` and `find` on the target screens (using a paper or
+simulated account) and try each step: agent-desktop for a desktop app, agent-browser for a web app. It writes the
+YAML, a person reviews it, and you dry-run it. For web apps, ask it to prefer `data-testid` or role + name with
+`exact: true`, to look for look-alike buttons (like 買進說明 next to 買進), and to note what the page shows when
+logged out, for `logged_out_when`. After app updates, redo the exploration. Keep guides in version control, and run a daily dry run to catch breakage
 early.
 
 ## What the runner enforces
@@ -466,25 +573,25 @@ agent-browser. It is skipped if agent-browser is not installed.
   - a whole buy on the re-rendering form succeeds;
   - the 買進 button without `exact` → `element_ambiguous` (it also matches 買進說明), and nothing is clicked.
 
-**Guide Server end to end:** `tests/test_guide_server_web.py` (13 tests). It starts real server processes with
-the browser guide and real headless Chrome. `tests/fault_serve.py` injects errors at the commit step. This is the
-matrix first run by hand on MockTrader:
-- auth: no or wrong token → 401; `/actions` shows `driver` and `origin`;
-- guards: no key or a malformed key → 400; over-limit, malformed or disallowed params → 422 before the page is
-  touched, key released;
-- a dry run cancels and places no order;
-- idempotency: K1 places one order; retrying K1 is replayed with no new order; K1 with other params →
-  `idempotency_key_reused`; `GET /runs/K1` → `completed`;
-- concurrency (slow page): the same key while it runs → 409 `in_progress`; another key → 409 busy, and released;
-  one order in total;
-- market closed → 422 `unexpected_state`, key released; the retry after reopening places the order;
-- logged out → 422 `auth_expired`, key released; after a new login is saved, the retry places the order;
-- commit-step errors, after or before the click: 422 `after_commit`, no cleanup, the retry is replayed, and the
-  order count is right (one, or none with the dialog left open);
-- server killed (SIGKILL) at the commit step: the dialog stays open and no order is placed. After a restart: 409
-  `outcome_unknown` and `interrupted`; then `--forget-key` and a retry place exactly one order;
-- HTTPS (plain HTTP to the TLS port fails) and mTLS (no client certificate → refused; with one → order placed);
-- SIGTERM closes the server's browser session; the token isn't in the log.
+**Guide Server end to end, web:** `tests/test_guide_server_web.py` (13 tests). It starts real server processes
+with the browser guide and real headless Chrome; `tests/fault_serve.py` injects errors at the commit step. It is
+the MockTrader table below, automated for the web app:
+
+| Test | Result |
+|---|---|
+| Auth | No or wrong token → 401. `/actions` shows `driver: browser` and the `origin` |
+| Guards | No key or a malformed key → 400. Over-limit, malformed or disallowed params → 422 before the page is touched; key released |
+| Dry run | 200, commit skipped, 取消 clicked; no order |
+| Idempotent replay | K1 → one order; retried K1 replayed with no new order; K1 with other params → 422 `idempotency_key_reused`; `GET /runs/K1` → `completed` |
+| Concurrency (slow page) | The same key while it runs → 409 `in_progress`; another key → 409 busy, and released; one order in total |
+| Market closed | 422 `unexpected_state`, key released; the retry after reopening places the order |
+| Logged out | 422 `auth_expired`, key released; after a new login is saved, the retry places the order with no restart |
+| Commit step errors after the click¹ | 422 `after_commit: true`, no cleanup, one order; the retry is replayed |
+| Commit step errors before the click¹ | Same 422; dialog left open for a person; no order; the retry is replayed |
+| Server killed (SIGKILL) at the commit step | Dialog stays open, no order. After a restart: 409 `outcome_unknown` and `interrupted`; `--forget-key` and a retry place exactly one order |
+| HTTPS | Plain HTTP to the TLS port fails; HTTPS order placed |
+| mTLS | No client certificate → refused; with one → order placed |
+| Shutdown | SIGTERM closes the server's browser session; the token isn't in the log |
 
 All 99 tests passed 3 runs in a row, in about 65 s per run.
 
@@ -511,12 +618,14 @@ rerun after the driver refactor, with the same results.
 | mTLS | `--tls-client-ca`: no client certificate → `certificate required` alert; with client certificate → 200 |
 | Orders over HTTPS | Dry-run `buy` (no key) → 200, commit skipped, 取消 clicked; real `buy` with key H1 → 委託成功, one order added; retried H1 → replayed, no new order; `GET /runs/H1` → `completed`; real `buy` over mTLS with a client certificate (key H2) → 委託成功, one order added |
 
-¹ These errors were injected with a test wrapper, because MockTrader never fails a click by itself.
+¹ These errors were injected with a test wrapper (`tests/fault_serve.py` for the web tests), because neither mock
+app fails a click by itself.
 
 ## Known limits
 
 - A single shared token: no per-client tokens or rotation. TLS certificates are reloaded only on restart.
-- The runner assumes one app window; there is no `--window-id` selection yet.
+- Desktop guides find the app's window by app name, or by a fixed `window_id` per element. There is no lookup of
+  a window by its title yet.
 - Saved web logins:
   - the file is plain JSON protected only by `0600` (agent-browser's `AGENT_BROWSER_ENCRYPTION_KEY` encryption
     isn't supported by the replay);
@@ -541,6 +650,11 @@ rerun after the driver refactor, with the same results.
   - Qt and native apps are usually fine.
   - WebView apps may need a launch flag (see Teams below).
   - Custom-drawn apps (canvas, some Java or game engines) may expose almost nothing.
+  - For a web app, run `agent-browser snapshot -i` on the order page. Controls drawn on a `<canvas>` are invisible
+    to it, and look-alike buttons need `exact: true` or a test id.
+- **For a web app, list every host it uses** (login, API, CDN) and put only those in `allowed_domains`. Check the
+  site's terms on automation, and expect bot checks or CAPTCHAs to stop a run: the runner aborts and never solves
+  them.
 - **Prefer an official broker API** if one exists. Driving the app's screens makes sense when the app is the only
   way in.
 - **Login and 2FA** stay with a person (`--login-browser` for web apps). The guide only checks that the app is
@@ -581,6 +695,32 @@ drive it.
 npm install -g agent-desktop && agent-desktop status      # permissions + supported surfaces
 agent-desktop snapshot --app MockTrader -i --compact --include-bounds
 agent-desktop find --app MockTrader --native-id order_symbol
+```
+
+## Background: agent-browser
+
+[agent-browser](https://github.com/vercel-labs/agent-browser) (0.45 in these tests) is the same idea for web
+pages: a CLI that drives Chrome over the DevTools protocol and prints the page's accessibility tree with a ref for
+every interactive element. It also contains no model. A daemon keeps one browser per `--session`, so each CLI call
+is quick.
+
+What matters for a deterministic runner, and why the browser driver does more than call it:
+
+- **It picks silently.** `click <css>` takes the first match and `find role … --name` matches substrings. The
+  driver counts matches itself first (see [Browser driver](#browser-driver)).
+- **Stale refs.** A ref from the latest snapshot is redirected to the element with the same role and name; an
+  older ref fails with `Unknown ref`, and nothing is clicked.
+- **Native dialogs block every read** until answered. With `--no-auto-dialog` they stay open, so the runner sees
+  them instead of having them dismissed for it.
+- `--allowed-domains` blocks other hosts, but can't be combined with `state load`, `--state` or `--profile`. That
+  is why the driver replays saved logins itself.
+- Changing a launch flag (`--headed`, `--allowed-domains`) on a running session restarts its browser.
+
+```bash
+npm install -g agent-browser && agent-browser install       # CLI + Chrome for Testing
+agent-browser --session demo open http://127.0.0.1:8799/
+agent-browser --session demo snapshot -i
+agent-browser --session demo close
 ```
 
 ## Appendix: Teams and WeChat findings
