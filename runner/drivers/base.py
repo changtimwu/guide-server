@@ -78,6 +78,15 @@ class Driver(ABC):
         """Accept / dismiss a native dialog the driver can't reach as an element (browser JS dialogs)."""
         raise Abort("guide_error", f"the '{self.kind}' driver has no native dialogs to answer")
 
+    def navigate(self, url: str) -> None:
+        raise Abort("guide_error", f"the '{self.kind}' driver cannot navigate")
+
+    def select(self, m: Match, value: str, by: str = "label") -> None:
+        raise Abort("guide_error", f"the '{self.kind}' driver has no select step")
+
+    def press(self, key: str, m: Match | None = None) -> ClickResult:
+        raise Abort("guide_error", f"the '{self.kind}' driver has no press step")
+
     def current_url(self) -> str | None:
         """The page URL for web drivers; None where it doesn't apply."""
         return None
@@ -85,8 +94,3 @@ class Driver(ABC):
     def close(self) -> None:
         """Release resources (e.g. a browser session) when the server stops."""
 
-    def check_locator(self, key: str, loc: dict) -> None:
-        unknown = set(loc) - self.locator_keys
-        if unknown:
-            raise Abort("guide_error", f"element '{key}': {sorted(unknown)} not supported by the "
-                        f"'{self.kind}' driver (allowed: {sorted(self.locator_keys)})")

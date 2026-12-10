@@ -78,7 +78,8 @@ class BrowserDriver(Driver):
                         {"js_dialog": m.group(1)})
         if any(s in err for s in NOT_FOUND):
             raise _NotFound(err)
-        raise Abort("action_failed" if args and args[0] in ("click", "fill", "dialog") else "browser_error",
+        raise Abort("action_failed" if args and args[0] in ("click", "fill", "dialog", "select", "focus", "press")
+                    else "browser_error",
                     f"{' '.join(args[:2])}: {err[:300]}")
 
     def _start(self) -> None:
@@ -220,6 +221,21 @@ class BrowserDriver(Driver):
         except _NotFound:
             return None
         return v if v not in (None, "") else self._text(m.ref) or v
+
+    def navigate(self, url: str) -> None:
+        self._started = True
+        self.run("open", url)
+
+    def select(self, m: Match, value: str, by: str = "label") -> None:
+        self.run("select", self._actionable(m), "--by", by, "--", value)
+
+    def press(self, key: str, m: Match | None = None) -> ClickResult:
+        self._start()
+        if m is not None:
+            self.run("focus", self._actionable(m))
+        data = self.run("press", "--", key)
+        note = "; a JavaScript dialog opened" if data.get("dialogOpened") else ""
+        return ClickResult(verified=False, detail=f"pressed {key}{note}")
 
     def answer_dialog(self, accept: bool, text: str | None = None) -> ClickResult:
         """Accept or dismiss a native JS alert/confirm/prompt."""

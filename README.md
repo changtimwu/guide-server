@@ -184,7 +184,7 @@ tool directly: it goes through a **driver**, chosen by the guide's `driver:` key
 | Driver | Status | Drives |
 |---|---|---|
 | `desktop` (default) | ✅ | Native apps through agent-desktop (OS accessibility tree) |
-| `browser` | ✅ prototype ([#1](https://github.com/changtimwu/agent-desktop-exp/issues/1): login handling and new steps still to come) | Web apps through agent-browser (headless Chrome) |
+| `browser` | ✅ prototype ([#1](https://github.com/changtimwu/agent-desktop-exp/issues/1): login handling still to come) | Web apps through agent-browser (headless Chrome) |
 
 A driver implements a small interface (`runner/drivers/base.py`):
 
@@ -252,8 +252,9 @@ the first, and `find role … --name` matches substrings. So the driver never le
 
 **Native JS dialogs.** The driver runs with `--no-auto-dialog`. A native dialog blocks every read on the page, so
 an unexpected `alert()` makes the run abort with `unexpected_state` instead of being clicked away.
-`answer_dialog()` exists for guides where a native `confirm()` is part of the flow; the matching guide step comes
-with the guide v2 work.
+When a native `confirm()` is part of the flow, the guide answers it with the `dialog: accept` step, which can be
+the commit step (see `buy_native_confirm` in `guides/mockwebtrader.yaml`). The cleanup step
+`dismiss_dialog_if_present` closes any native dialog left open after an abort.
 
 **Login.** Log in using the guide's own session and flags. Changing `--allowed-domains` (or other launch
 settings) makes agent-browser relaunch the browser, which loses the login. Also, agent-browser does not allow
@@ -315,17 +316,45 @@ actions:
 
 **Step types:**
 
-| Step | What it does |
-|---|---|
-| `precheck` | `exists` / `absent` |
-| `set_value` | Sets a field. Uses `type` instead when the guide is headed |
-| `verify` | `value_equals` / `value_contains` |
-| `click` | Clicks an element |
-| `wait` | `appears` / `gone`, with `timeout_ms` and `fail_if`; polls `find` every 300 ms |
-| `verify_dialog_shows` | Checks that the open sheet or alert contains the given texts |
-| `read` | Returns an element's value |
+| Step | Drivers | What it does |
+|---|---|---|
+| `precheck` | all | `exists` / `absent` |
+| `set_value` | all | Sets a field. Uses `type` instead when the guide is headed |
+| `verify` | all | `value_equals` / `value_contains` on an element |
+| `verify: {url_matches}` | browser | The page URL matches a regex, e.g. still on the expected site before the commit |
+| `click` | all | Clicks an element |
+| `wait` | all | `appears` / `gone`, with `timeout_ms` and `fail_if`; polls `find` every 300 ms |
+| `verify_dialog_shows` | all | Checks that the open dialog contains the given texts (sheet/alert, modal `<dialog>`, or native JS dialog) |
+| `read` | all | Returns an element's value |
+| `navigate` | browser | `start`, a URL, or a path relative to `start_url`. It is refused (`navigation_blocked`) if the URL is outside `allowed_domains` |
+| `select` | browser | `{target, value, by: label\|value}` picks a dropdown option |
+| `press` | browser | `{key, target?}` presses a key such as `Enter` or `Control+a`, focusing `target` first |
+| `dialog` | browser | `accept` or `dismiss` answers a native JS `alert()` / `confirm()` |
 
-Add `commit: true` to the one irreversible step. `on_abort` holds `click_if_present` cleanup steps.
+**Commit and cleanup:**
+
+- Add `commit: true` to the **one** irreversible step. It can go on `click`, `dialog` or `press`.
+- `on_abort` holds cleanup steps: `click_if_present: <element>`, and in browser guides
+  `dismiss_dialog_if_present: true`.
+
+**Guide versions.** Desktop guides need no `version`. Browser guides use `version: 2` with `driver: browser`.
+
+**Checked when the guide loads** (`runner/guide_schema.py`). Before the server starts, the checker reports every
+problem at once:
+- unknown keys or steps;
+- a step or locator key the driver can't do;
+- an element that doesn't exist;
+- a `{placeholder}` that isn't one of the action's parameters;
+- more than one `commit: true` per action;
+- a bad regex or key name;
+- a `start_url` or `navigate` URL outside `allowed_domains`.
+
+```
+guides/bad.yaml: 3 problem(s):
+  - element 'symbol_box': ['css'] not supported by the 'desktop' driver (allowed: [...])
+  - action 'buy' step 2 (set_value): placeholder {sym} is not a parameter of 'buy'
+  - action 'buy' step 8 (clik): unknown step (known: ['click', 'dialog', 'navigate', ...])
+```
 
 **Lookup keys:** `role`, `name`, `native_id`, `text`, `value`, `surface`, `exact`, `states`, `within`, and
 `pick: first|last`. Use `pick` only when duplicates are expected; otherwise more than one match aborts the run.
@@ -365,17 +394,28 @@ fake trading app driver, `tests/test_runner_core.py` (13 tests):
 - commit-click errors, before and after the click;
 - guide load errors: unknown driver, unsupported locator key, bad `within`.
 
-**Browser driver:** `tests/test_browser_driver.py` (16 tests) runs `mock-web/` in real headless Chrome through
+**Guide checker, no GUI:** `tests/test_guide_schema.py` (31 tests). Both shipped guides are valid, every kind
+of problem is caught, and all problems are reported together.
+
+**Browser driver:** `tests/test_browser_driver.py` (23 tests) runs `mock-web/` in real headless Chrome through
 agent-browser. It is skipped if agent-browser is not installed.
 - Lookups: test id, role/name, substring match → ambiguous while `exact` → one, hidden element → absent, several
   CSS matches → not actionable.
 - Reading back flag-shaped input such as `--json`.
 - The modal dialog scope, a native `confirm()` as a surface that blocks every other lookup, and text-only
   locators as presence checks.
-- The guide end to end: dry run, real buy, market closed (cleanup clicks 好), expired session, unexpected
-  `alert()` aborts, and a slow page is waited for.
+- The guide end to end: dry run, real buy, market closed (cleanup clicks 好), expired session, and a slow page
+  is waited for.
+- An unexpected `alert()` aborts; cleanup dismisses it, then cancels the modal the page opens next.
+- Version 2 steps:
+  - `select` reaches the order (市價 shows in the history), and an order type outside `allowed` is rejected;
+  - the native `confirm()` flow: dry run dismisses it, real run accepts it as the commit;
+  - that flow times out cleanly when the page shows its own modal instead;
+  - `navigate` outside `allowed_domains` → `navigation_blocked`, while relative paths work;
+  - `url_matches` mismatch → `verify_failed`;
+  - `press Enter` submits a form.
 
-It passed 4 runs in a row, in about 10 s per run. Through the Guide Server over HTTPS:
+All 67 tests passed 3 runs in a row, in about 18 s per run. Through the Guide Server over HTTPS:
 - `/actions` works;
 - a buy without a key gets 400;
 - a dry run cancels, with 2 audit screenshots;
@@ -512,8 +552,9 @@ and uploads.
 |---|---|
 | `runner/rpa_runner.py` | The runner core and Guide Server. Python, run with `uv run`; PyYAML comes from the inline script metadata |
 | `runner/drivers/` | `base.py`: driver interface, `Abort`, `Match`; `desktop.py`: the agent-desktop driver; `browser.py`: the agent-browser driver |
-| `guides/mockwebtrader.yaml`, `mock-web/index.html` | Browser guide and the mock web trading page it drives: login, order form, a modal confirm, a decoy 買進說明 button, and test switches for market closed, native `confirm()`, slow response, surprise `alert()` and session expiry |
+| `guides/mockwebtrader.yaml`, `mock-web/index.html` | Browser guide and the mock web trading page it drives: login, order form with an order-type dropdown, a modal confirm, a decoy 買進說明 button, and test switches (kept across reloads) for market closed, native `confirm()`, slow response, surprise `alert()` and session expiry |
 | `tests/test_browser_driver.py` | Browser driver and guide tests in headless Chrome |
+| `runner/guide_schema.py`, `tests/test_guide_schema.py` | The load-time guide check, and its tests |
 | `tests/test_runner_core.py` | Runner core tests with a fake driver (no GUI) |
 | `guides/mocktrader.yaml` | Guide for MockTrader: `buy` and `read_orders` |
 | `mock-app/MockTrader.swift`, `mock-app/build.sh` | Mock AppKit order-entry app: symbol/qty/price, 買進, a 確認送出/取消 confirmation sheet, result label, history, and a 模擬休市 checkbox |

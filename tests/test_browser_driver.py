@@ -23,7 +23,7 @@ import rpa_runner as r  # noqa: E402
 from drivers import Abort, BrowserDriver  # noqa: E402
 
 pytestmark = pytest.mark.skipif(shutil.which("agent-browser") is None, reason="agent-browser not installed")
-BUY = {"symbol": "2330", "qty": "10", "price": "100"}
+BUY = {"symbol": "2330", "qty": "10", "price": "100", "order_type": "限價"}
 
 
 @pytest.fixture(scope="module")
@@ -39,7 +39,7 @@ def site():
 @pytest.fixture(scope="module")
 def guide(site):
     g = r.load_guide(ROOT / "guides" / "mockwebtrader.yaml")
-    g["browser"] = {**g["browser"], "start_url": site + "?reset", "session": f"gs-test-{uuid.uuid4().hex[:8]}"}
+    g["browser"] = {**g["browser"], "start_url": site, "session": f"gs-test-{uuid.uuid4().hex[:8]}"}
     return g
 
 
@@ -52,7 +52,7 @@ def runner(guide):
 
 @pytest.fixture()
 def drv(runner, site):
-    """Fresh, logged-in page for each test."""
+    """Fresh, logged-in page for each test (?reset clears orders, login and test switches)."""
     d: BrowserDriver = runner.driver
     d.run("open", site + "?reset")
     d.click(d.find({"role": "button", "name": "登入", "exact": True})[0])
@@ -177,9 +177,10 @@ def test_guide_unexpected_alert_aborts(runner, drv):
     toggle(drv, "sim-alert")
     res = runner.run("buy", BUY)
     assert not res.ok and res.error["reason"] == "unexpected_state" and not res.error["after_commit"]
-    runner.driver.answer_dialog(accept=True)          # the page then opens its own confirm modal: cancel it
-    d = runner.driver
-    d.click(d.find({"surface": "dialog", "role": "button", "name": "取消", "exact": True})[0])
+    # cleanup dismissed the alert, then cancelled the confirm modal the page opened after it
+    cleanup = [s.get("dialog") or s.get("clicked") for s in res.steps if s["step"] == "cleanup"]
+    assert cleanup == ["dismissed alert", "cancel_button"]
+    toggle(runner.driver, "sim-alert")
     assert order_count(runner) == 0
 
 
@@ -189,3 +190,55 @@ def test_guide_slow_page_is_waited_for(runner, drv):
     assert res.ok, res.error
     assert order_count(runner) == 1
 
+
+
+# ---- version 2 steps -------------------------------------------------------------------------------------
+
+def test_select_step_reaches_the_order(runner, drv):
+    res = runner.run("buy", {**BUY, "order_type": "市價"})
+    assert res.ok, res.error
+    assert "市價" in runner.run("read_orders", {}).steps[-1]["detail"]
+
+
+def test_order_type_outside_allowed_list_is_rejected(runner, drv):
+    res = runner.run("buy", {**BUY, "order_type": "停損"})
+    assert res.error["reason"] == "limit" and not res.steps[:-1]
+
+
+def test_native_confirm_as_commit(runner, drv):
+    toggle(drv, "sim-native-confirm")
+    dry = runner.run("buy_native_confirm", BUY, dry_run=True)
+    assert dry.ok and not dry.committed
+    assert [s.get("dialog") for s in dry.steps if s["step"] == "cleanup"] == ["dismissed confirm"]
+    res = runner.run("buy_native_confirm", BUY)
+    assert res.ok and res.committed, res.error
+    assert any("accepted confirm" in (s.get("detail") or "") for s in res.steps)
+    assert order_count(runner) == 1
+
+
+def test_native_confirm_flow_refuses_the_modal_variant(runner, drv):
+    # switch off: the page shows its own <dialog>, the guide waits for a JS confirm that never comes
+    res = runner.run("buy_native_confirm", BUY)
+    assert res.error["reason"] == "timeout" and order_count(runner) == 0
+
+
+def test_navigate_outside_allowed_domains_is_blocked_at_runtime(guide, drv):
+    g = {**guide, "actions": {"go": {"params": ["url"], "steps": [{"navigate": "{url}"}]}}}
+    run = r.Runner(g)
+    res = run.run("go", {"url": "https://example.com/"})
+    assert res.error["reason"] == "navigation_blocked"
+    assert run.run("go", {"url": "/?x=1"}).ok                  # relative URLs resolve against start_url
+
+
+def test_url_matches(guide, drv):
+    g = {**guide, "actions": {"chk": {"steps": [{"navigate": "start"}, {"verify": {"url_matches": "^https://bank\\."}}]}}}
+    res = r.Runner(g).run("chk", {})
+    assert res.error["reason"] == "verify_failed" and "expected to match" in res.error["detail"]
+
+
+def test_press_enter_submits(drv):
+    drv.click(drv.find({"role": "button", "name": "登出 (模擬逾時)", "exact": True})[0])
+    box = drv.find({"role": "textbox", "name": "帳號", "exact": True})[0]
+    drv.set_value(box, "demo")
+    assert drv.press("Enter", box).detail == "pressed Enter"
+    assert drv.find({"testid": "account-badge"})

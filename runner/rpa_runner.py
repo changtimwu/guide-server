@@ -43,6 +43,7 @@ from typing import Any
 import yaml
 
 from drivers import Abort, Driver, Match, make_driver
+from guide_schema import host_allowed, resolve_url, step_verb, validate_guide
 
 POLL_S = 0.3
 
@@ -84,11 +85,8 @@ class Runner:
         self.validate()
 
     def validate(self) -> None:
-        """Fail at load time, not mid-run: every locator key must be one the driver supports."""
-        for key, loc in self.elements.items():
-            self.driver.check_locator(key, loc)
-            if loc.get("within") and loc["within"] not in self.elements:
-                raise Abort("guide_error", f"element '{key}': within '{loc['within']}' is not an element")
+        """Fail at load time, not mid-run (guide_schema.validate_guide lists every problem at once)."""
+        validate_guide(self.guide, self.driver)
 
     # ---- element resolution -------------------------------------------------
 
@@ -181,7 +179,7 @@ class Runner:
             self.check_params(action, params)
             for i, raw in enumerate(action["steps"]):
                 step = fill(raw, params)
-                (verb, arg), = step.items() if len(step) == 1 else [(k, v) for k, v in step.items() if k != "commit"]
+                verb, arg = step_verb(step)
                 commit = bool(raw.get("commit")) if isinstance(raw, dict) else False
                 if commit and dry_run:
                     result.steps.append({"i": i, "step": verb, "ok": True, "skipped": "dry_run (commit step)"})
@@ -213,8 +211,12 @@ class Runner:
         """Best-effort steps to leave the app in a neutral state (e.g. cancel an open dialog)."""
         for raw in action.get("on_abort", []):
             step = fill(raw, params)
-            (verb, arg), = step.items()
+            verb, arg = step_verb(step)
             try:
+                if verb == "dismiss_dialog_if_present":
+                    if self.driver.find({"surface": "js_dialog"}):
+                        res = self.driver.answer_dialog(accept=False)
+                        result.steps.append({"step": "cleanup", "dialog": res.detail})
                 if verb == "click_if_present":
                     if self.matches(arg, params):
                         self.driver.click(self.resolve(arg, params))
@@ -234,6 +236,11 @@ class Runner:
         if verb == "set_value":
             self.driver.set_value(self.resolve(arg["target"], params), str(arg["value"]))
             return None
+        if verb == "verify" and "url_matches" in arg:
+            url = self.driver.current_url() or ""
+            if not re.search(str(arg["url_matches"]), url):
+                raise Abort("verify_failed", f"page is {url!r}, expected to match {arg['url_matches']!r}")
+            return f"url={url!r}"
         if verb == "verify":
             loc_matches = self.matches(arg["target"], params)
             if len(loc_matches) != 1:
@@ -268,6 +275,27 @@ class Runner:
             found = self.matches(arg["target"], params)
             val = (self.driver.value_of(found[0]) or found[0].name) if found else None
             return f"{arg['target']}={val!r}"
+        if verb == "navigate":
+            b = self.guide.get("browser") or {}
+            url = resolve_url(b.get("start_url", ""), arg.get("url") if isinstance(arg, dict) else arg)
+            if b.get("allowed_domains") and not host_allowed(url, b["allowed_domains"]):
+                raise Abort("navigation_blocked", f"{url!r} is not within allowed_domains")
+            self.driver.navigate(url)
+            return f"url={self.driver.current_url()!r}"
+        if verb == "select":
+            self.driver.select(self.resolve(arg["target"], params), str(arg["value"]), arg.get("by", "label"))
+            return None
+        if verb == "press":
+            target = self.resolve(arg["target"], params) if arg.get("target") else None
+            res = self.driver.press(str(arg["key"]), target)
+            if commit and not res.verified:
+                return f"{res.detail} (outcome must be proven by next step)"
+            return res.detail
+        if verb == "dialog":
+            res = self.driver.answer_dialog(accept=arg == "accept")
+            if commit and not res.verified:
+                return f"{res.detail} (outcome must be proven by next step)"
+            return res.detail
         raise Abort("guide_error", f"unknown step '{verb}'")
 
 

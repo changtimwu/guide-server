@@ -1,11 +1,13 @@
 # Guide for mock-web/index.html (MockWebTrader), driven through agent-browser.
 #   python3 -m http.server 8799 --bind 127.0.0.1 -d mock-web
-# Same shape as guides/mocktrader.yaml: only the driver and the element lookups differ.
+# Same shape as guides/mocktrader.yaml; version 2 adds browser-only steps (navigate, select, press, dialog,
+# verify url_matches) and the dismiss_dialog_if_present cleanup.
+version: 2
 app: MockWebTrader
 driver: browser
 browser:
   start_url: "http://127.0.0.1:8799/"
-  allowed_domains: ["127.0.0.1"]      # agent-browser --allowed-domains: nothing else is loaded or navigated to
+  allowed_domains: ["127.0.0.1"]      # agent-browser --allowed-domains, and checked by the runner on navigate
   session: mockwebtrader              # agent-browser --session: isolated cookies / storage / tabs
   headed: false
 
@@ -15,6 +17,7 @@ elements:
   symbol_box:     { testid: order-symbol }
   qty_box:        { role: textbox, name: "數量", exact: true }
   price_box:      { role: textbox, name: "價格", exact: true }
+  type_select:    { testid: order-type }
   buy_button:     { role: button, name: "買進", exact: true } # a decoy "買進說明" exists: exact is required
   result_label:   { testid: order-result }
   history:        { testid: order-history }
@@ -24,18 +27,21 @@ elements:
   # things that must never be silently ignored
   closed_alert:   { surface: dialog, text: "目前休市" }
   closed_ok:      { surface: dialog, role: button, name: "好", exact: true }
-  any_js_dialog:  { surface: js_dialog }                     # a native alert()/confirm() nobody expected
+  any_js_dialog:  { surface: js_dialog }                     # a native alert()/confirm()
+  confirm_js:     { surface: js_dialog, text: "確認委託" }    # the native confirm() variant of the order flow
   order_ok:       { testid: order-result, text: "委託成功" }
 
 actions:
   buy:
-    params:
+    params: &order_params
       - { name: symbol, pattern: "[0-9A-Z]{1,6}" }
       - { name: qty,    type: int,    min: 1, max: 5000 }
       - { name: price,  type: number, min: 0.01, max: 10000 }
-    limits:
+      - { name: order_type, allowed: ["限價", "市價"] }
+    limits: &order_limits
       - { name: notional, max_product: ["{qty}", "{price}"], max: 2000000 }
     steps:
+      - navigate:  start                                # always begin from the known order page
       - precheck:  { exists: [logged_in, buy_button], absent: [login_form, confirm_button, closed_alert, any_js_dialog] }
       - set_value: { target: symbol_box, value: "{symbol}" }
       - verify:    { target: symbol_box, value_equals: "{symbol}" }
@@ -43,19 +49,48 @@ actions:
       - verify:    { target: qty_box, value_equals: "{qty}" }
       - set_value: { target: price_box, value: "{price}" }
       - verify:    { target: price_box, value_equals: "{price}" }
+      - select:    { target: type_select, value: "{order_type}" }
       - click:     { target: buy_button }
-      - wait:      { appears: confirm_button, timeout_ms: 5000, fail_if: [closed_alert, login_form] }
-      - verify_dialog_shows: ["{symbol}", "數量 {qty}", "價格 {price}"]
+      - wait:      { appears: confirm_button, timeout_ms: 5000, fail_if: [closed_alert, login_form, any_js_dialog] }
+      - verify_dialog_shows: ["{symbol}", "數量 {qty}", "價格 {price}", "{order_type}"]
+      - verify:    { url_matches: "^http://127\\.0\\.0\\.1(:\\d+)?/" }   # still on the expected site
       - click:     { target: confirm_button }
         commit: true                                    # --dry-run stops right before this step
       - wait:      { appears: order_ok, timeout_ms: 10000 }
       - read:      { target: result_label }
     on_abort:                                           # leave the page neutral, never place anything
+      - dismiss_dialog_if_present: true
       - click_if_present: cancel_button
+      - click_if_present: closed_ok
+
+  # Same order, for the page variant that confirms with the browser's own confirm() box (switch 用瀏覽器 confirm()).
+  buy_native_confirm:
+    params: *order_params
+    limits: *order_limits
+    steps:
+      - navigate:  start
+      - precheck:  { exists: [logged_in, buy_button], absent: [login_form, any_js_dialog] }
+      - set_value: { target: symbol_box, value: "{symbol}" }
+      - verify:    { target: symbol_box, value_equals: "{symbol}" }
+      - set_value: { target: qty_box, value: "{qty}" }
+      - verify:    { target: qty_box, value_equals: "{qty}" }
+      - set_value: { target: price_box, value: "{price}" }
+      - verify:    { target: price_box, value_equals: "{price}" }
+      - select:    { target: type_select, value: "{order_type}" }
+      - click:     { target: buy_button }
+      - wait:      { appears: confirm_js, timeout_ms: 5000 }
+      - verify_dialog_shows: ["{symbol}", "數量 {qty}", "價格 {price}", "{order_type}"]
+      - dialog:    accept
+        commit: true
+      - wait:      { appears: order_ok, timeout_ms: 10000 }
+      - read:      { target: result_label }
+    on_abort:
+      - dismiss_dialog_if_present: true
       - click_if_present: closed_ok
 
   read_orders:
     params: []
     steps:
+      - navigate: start
       - precheck: { exists: [logged_in], absent: [login_form] }
       - read:     { target: history }
