@@ -9,6 +9,7 @@ with no LLM at runtime.
 
   uv run runner/rpa_runner.py guides/mocktrader.yaml buy symbol=2330 qty=1000 price=1050 [--dry-run]
   uv run runner/rpa_runner.py guides/mocktrader.yaml --serve 127.0.0.1:8765
+      (every request needs `Authorization: Bearer <token>`; token from $GUIDE_SERVER_TOKEN or --token-file)
 
 The guide stores *lookups* (role / name / native_id / text / surface), never refs. Every step finds its
 element fresh, acts, and verifies. Anything unexpected aborts; nothing is ever improvised.
@@ -16,9 +17,12 @@ element fresh, acts, and verifies. Anything unexpected aborts; nothing is ever i
 from __future__ import annotations
 
 import argparse
+import hmac
+import ipaddress
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -344,26 +348,71 @@ def load_guide(path: Path) -> dict:
         return yaml.safe_load(f) if path.suffix in (".yaml", ".yml") else json.load(f)
 
 
-def serve(runner: Runner, addr: str) -> None:
+def load_or_create_token(token_file: Path) -> tuple[str, str]:
+    """Token from $GUIDE_SERVER_TOKEN, else from token_file (created 0600 with a random token if missing)."""
+    env = os.environ.get("GUIDE_SERVER_TOKEN", "").strip()
+    if env:
+        if len(env) < 16:
+            sys.exit("GUIDE_SERVER_TOKEN is too short (need at least 16 characters)")
+        return env, "$GUIDE_SERVER_TOKEN"
+    if token_file.exists():
+        if token_file.stat().st_mode & 0o077:
+            sys.exit(f"{token_file} is readable by other users; run: chmod 600 {token_file}")
+        tok = token_file.read_text().strip()
+        if len(tok) < 16:
+            sys.exit(f"token in {token_file} is too short (need at least 16 characters)")
+        return tok, str(token_file)
+    token_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tok = secrets.token_urlsafe(32)
+    fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok + "\n")
+    return tok, f"{token_file} (newly created)"
+
+
+def serve(runner: Runner, addr: str, token: str, token_source: str, allow_remote: bool) -> None:
+    """Guide Server: a token-protected local HTTP API that runs guide actions for a control system."""
     host, port = addr.rsplit(":", 1)
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback and not allow_remote:
+        sys.exit(f"refusing to bind {host}: plain HTTP would expose the token on the network. "
+                 "Use 127.0.0.1, or pass --allow-remote behind a TLS proxy / SSH tunnel.")
     lock = threading.Lock()  # one desktop, one job at a time
+    expected = token.encode()
 
     class H(BaseHTTPRequestHandler):
-        def _send(self, code: int, body: dict) -> None:
+        def _send(self, code: int, body: dict, headers: dict | None = None) -> None:
             raw = json.dumps(body, ensure_ascii=False, default=str).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
 
+        def _authorized(self) -> bool:
+            auth = self.headers.get("Authorization", "")
+            scheme, _, presented = auth.partition(" ")
+            ok = scheme.lower() == "bearer" and hmac.compare_digest(presented.strip().encode(), expected)
+            if not ok:
+                self._send(401, {"error": "unauthorized"}, {"WWW-Authenticate": 'Bearer realm="guide-server"'})
+            return ok
+
         def do_GET(self) -> None:
+            if not self._authorized():
+                return
             if self.path == "/actions":
                 acts = {k: v.get("params", []) for k, v in runner.guide.get("actions", {}).items()}
                 return self._send(200, {"app": runner.guide["app"], "actions": acts})
             self._send(404, {"error": "not found"})
 
         def do_POST(self) -> None:
+            if not self._authorized():
+                return
             if self.path != "/run":
                 return self._send(404, {"error": "not found"})
             try:
@@ -381,7 +430,8 @@ def serve(runner: Runner, addr: str) -> None:
         def log_message(self, fmt: str, *a: Any) -> None:
             sys.stderr.write(f"[{datetime.now():%H:%M:%S}] {fmt % a}\n")
 
-    print(f"serving {runner.guide['app']} guide on http://{host}:{port}  (POST /run, GET /actions)", file=sys.stderr)
+    print(f"Guide Server: serving {runner.guide['app']} guide on http://{host}:{port}  (POST /run, GET /actions)\n"
+          f"auth: Bearer token from {token_source}", file=sys.stderr)
     ThreadingHTTPServer((host, int(port)), H).serve_forever()
 
 
@@ -394,13 +444,18 @@ def main() -> None:
     ap.add_argument("--audit-dir", type=Path, default=Path("runs"), help="screenshots of confirm/abort screens")
     ap.add_argument("--no-audit", action="store_true")
     ap.add_argument("--trace", type=Path, help="agent-desktop trace JSONL")
-    ap.add_argument("--serve", metavar="HOST:PORT", help="run an HTTP server instead (bind to 127.0.0.1)")
+    ap.add_argument("--serve", metavar="HOST:PORT", help="run the Guide Server (HTTP API) instead (bind to 127.0.0.1)")
+    ap.add_argument("--token-file", type=Path, default=Path.home() / ".config" / "guide-server" / "token",
+                    help="bearer token for the Guide Server (created 0600 if missing; $GUIDE_SERVER_TOKEN overrides)")
+    ap.add_argument("--allow-remote", action="store_true",
+                    help="allow --serve on a non-loopback address (only behind TLS / an SSH tunnel)")
     a = ap.parse_args()
 
     runner = Runner(load_guide(a.guide), None if a.no_audit else a.audit_dir)
     runner.ad.trace = a.trace
     if a.serve:
-        return serve(runner, a.serve)
+        token, source = load_or_create_token(a.token_file)
+        return serve(runner, a.serve, token, source, a.allow_remote)
     if not a.action:
         ap.error("action is required unless --serve")
     params = dict(p.split("=", 1) for p in a.params)

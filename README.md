@@ -272,15 +272,40 @@ uv run runner/rpa_runner.py guides/mocktrader.yaml buy symbol=2330 qty=1000 pric
 uv run runner/rpa_runner.py guides/mocktrader.yaml buy symbol=2330 qty=1000 price=1050
 uv run runner/rpa_runner.py guides/mocktrader.yaml read_orders
 
-# or as a local service for the main control system (one job at a time; no auth, so bind to 127.0.0.1)
+# or run the Guide Server for the main control system (see below)
 uv run runner/rpa_runner.py guides/mocktrader.yaml --serve 127.0.0.1:8765
-curl -s 127.0.0.1:8765/actions
-curl -s -X POST 127.0.0.1:8765/run -d '{"action":"buy","params":{"symbol":"2454","qty":"50","price":"1200"}}'
 ```
 
 Output is one JSON result: `ok`, `committed`, per-step timings and details, `error`
-(`reason`, `detail`, `after_commit`) and `audit` (screenshot paths under `runs/`). The exit code is 0 or 1; over HTTP
-the status is 200 or 422, and 409 while another run is in progress.
+(`reason`, `detail`, `after_commit`) and `audit` (screenshot paths under `runs/`). The exit code is 0 or 1.
+
+#### Guide Server
+
+`--serve` starts the **Guide Server**: a small token-protected HTTP API that runs guide actions on behalf of your
+main control system. It runs one job at a time, because there is one desktop.
+
+| Endpoint | Does |
+|---|---|
+| `GET /actions` | Lists the guide's actions and their parameter rules |
+| `POST /run` | Body `{"action": "buy", "params": {...}, "dry_run": false}`. Returns the run result: **200** ok, **422** run failed or was rejected, **409** another run is in progress, **401** bad or missing token |
+
+Every request needs `Authorization: Bearer <token>`:
+
+- The token comes from `$GUIDE_SERVER_TOKEN`, or else from `--token-file`
+  (default `~/.config/guide-server/token`). If the file doesn't exist, the server creates it with a random token
+  and owner-only permissions (`0600`).
+- The server refuses to start if the token file is readable by other users or the token is shorter than 16
+  characters. Tokens are compared in constant time and never logged.
+- It binds to loopback only. A non-loopback address such as `0.0.0.0` is refused unless you pass `--allow-remote`,
+  because plain HTTP would expose the token. Use that only behind a TLS proxy or an SSH tunnel.
+
+```bash
+uv run runner/rpa_runner.py guides/mocktrader.yaml --serve 127.0.0.1:8765
+TOKEN=$(cat ~/.config/guide-server/token)
+curl -s -H "Authorization: Bearer $TOKEN" 127.0.0.1:8765/actions
+curl -s -H "Authorization: Bearer $TOKEN" -X POST 127.0.0.1:8765/run \
+  -d '{"action":"buy","params":{"symbol":"2454","qty":"50","price":"1200"}}'
+```
 
 **Guide step types:** `precheck` (`exists` / `absent`), `set_value`, `verify` (`value_equals` / `value_contains`),
 `click`, `wait` (`appears` / `gone`, with `timeout_ms` and `fail_if`), `verify_dialog_shows`, `read`. Mark the
@@ -309,9 +334,11 @@ match aborts).
 | `--dry-run` buy | All fields set and checked, dialog checked, commit skipped, 取消 clicked → app shows 已取消 |
 | Real buy | 確認送出 `delivered_verified`, 委託成功 #1 seen, history `#1 買進 2330 x1000 @ 1050`. About 7 s end to end. |
 | Market closed (模擬休市 on) | Aborted with `unexpected_state` (`closed_alert` appeared), cleanup clicked 好, nothing ordered |
-| HTTP server | `GET /actions`, `POST /run` → order #2, over-limit request → 422 |
+| Guide Server | `GET /actions`, `POST /run` → order #2, over-limit request → 422 |
+| Guide Server auth | No header, wrong token, or `Basic` scheme → 401 with `WWW-Authenticate`; correct token → 200; `$GUIDE_SERVER_TOKEN` honoured; token file created `0600`; world-readable file, short token and `0.0.0.0` bind refused at startup; token absent from logs |
 
-**Known limits of the prototype:** no authentication on the HTTP server; one app window assumed (no `--window-id`
+**Known limits of the prototype:** the Guide Server speaks plain HTTP (no TLS) and has a single shared token (no
+per-client tokens or rotation); one app window assumed (no `--window-id`
 selection yet); `wait` polls `find` every 300 ms; no idempotency key, so the caller must not resend a request whose
 outcome is unknown. Check `read_orders` first.
 
