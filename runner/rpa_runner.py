@@ -10,6 +10,8 @@ with no LLM at runtime.
   uv run runner/rpa_runner.py guides/mocktrader.yaml buy symbol=2330 qty=1000 price=1050 [--dry-run]
   uv run runner/rpa_runner.py guides/mocktrader.yaml --serve 127.0.0.1:8765
       (every request needs `Authorization: Bearer <token>`; token from $GUIDE_SERVER_TOKEN or --token-file)
+  uv run runner/rpa_runner.py guides/mocktrader.yaml --serve 0.0.0.0:8765 \
+      --tls-cert server.crt --tls-key server.key [--tls-client-ca ca.crt]      (HTTPS, optional mTLS)
 
 The guide stores *lookups* (role / name / native_id / text / surface), never refs. Every step finds its
 element fresh, acts, and verifies. Anything unexpected aborts; nothing is ever improvised.
@@ -24,6 +26,8 @@ import json
 import os
 import re
 import secrets
+import socket
+import ssl
 import sqlite3
 import subprocess
 import sys
@@ -377,6 +381,25 @@ def load_or_create_token(token_file: Path) -> tuple[str, str]:
     return tok, f"{token_file} (newly created)"
 
 
+def tls_context(cert: Path, key: Path, client_ca: Path | None) -> ssl.SSLContext:
+    """Server-side TLS (1.2+). With client_ca, every client must present a certificate signed by it (mTLS)."""
+    for f in [cert, key] + ([client_ca] if client_ca else []):
+        if not f.is_file():
+            sys.exit(f"TLS file not found: {f}")
+    if key.stat().st_mode & 0o077:
+        sys.exit(f"{key} is readable by other users; run: chmod 600 {key}")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.load_cert_chain(cert, key)
+        if client_ca:
+            ctx.load_verify_locations(client_ca)
+            ctx.verify_mode = ssl.CERT_REQUIRED
+    except (ssl.SSLError, OSError) as e:
+        sys.exit(f"cannot load TLS files: {e}")
+    return ctx
+
+
 KEY_RE = re.compile(r"[\x21-\x7e]{1,255}")  # printable ASCII, no spaces
 
 
@@ -457,20 +480,23 @@ class IdempotencyStore:
 
 
 def serve(runner: Runner, addr: str, token: str, token_source: str, allow_remote: bool,
-          idem: IdempotencyStore) -> None:
-    """Guide Server: a token-protected local HTTP API that runs guide actions for a control system."""
+          idem: IdempotencyStore, tls: ssl.SSLContext | None = None, tls_desc: str = "") -> None:
+    """Guide Server: a token-protected HTTP(S) API that runs guide actions for a control system."""
     host, port = addr.rsplit(":", 1)
     try:
         loopback = host == "localhost" or ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
         loopback = False
-    if not loopback and not allow_remote:
+    if not loopback and not tls and not allow_remote:
         sys.exit(f"refusing to bind {host}: plain HTTP would expose the token on the network. "
-                 "Use 127.0.0.1, or pass --allow-remote behind a TLS proxy / SSH tunnel.")
+                 "Use 127.0.0.1, enable TLS (--tls-cert/--tls-key), "
+                 "or pass --allow-remote behind a TLS proxy / SSH tunnel.")
     lock = threading.Lock()  # one desktop, one job at a time
     expected = token.encode()
 
     class H(BaseHTTPRequestHandler):
+        timeout = 30  # socket reads/writes (TLS handshake, request headers); not the run itself
+
         def _send(self, code: int, body: dict, headers: dict | None = None) -> None:
             raw = json.dumps(body, ensure_ascii=False, default=str).encode()
             self.send_response(code)
@@ -564,9 +590,28 @@ def serve(runner: Runner, addr: str, token: str, token_source: str, allow_remote
         def log_message(self, fmt: str, *a: Any) -> None:
             sys.stderr.write(f"[{datetime.now():%H:%M:%S}] {fmt % a}\n")
 
-    print(f"Guide Server: serving {runner.guide['app']} guide on http://{host}:{port}  (POST /run, GET /actions)\n"
-          f"auth: Bearer token from {token_source}\nidempotency store: {idem.path}", file=sys.stderr)
-    ThreadingHTTPServer((host, int(port)), H).serve_forever()
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def get_request(self) -> tuple[socket.socket, Any]:
+            conn, peer = super().get_request()
+            if tls:  # handshake happens lazily in the handler thread, so a slow client can't block accept()
+                conn = tls.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
+            return conn, peer
+
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            e = sys.exc_info()[1]
+            if isinstance(e, (ssl.SSLError, ConnectionError, TimeoutError)):  # bad client, not a server bug
+                sys.stderr.write(f"[{datetime.now():%H:%M:%S}] {client_address[0]} connection rejected: "
+                                 f"{type(e).__name__}: {getattr(e, 'reason', None) or e}\n")
+            else:
+                super().handle_error(request, client_address)
+
+    scheme = "https" if tls else "http"
+    print(f"Guide Server: serving {runner.guide['app']} guide on {scheme}://{host}:{port}  (POST /run, GET /actions)\n"
+          f"auth: Bearer token from {token_source}\n"
+          f"tls: {tls_desc if tls else 'off (plain HTTP)'}\nidempotency store: {idem.path}", file=sys.stderr)
+    Server((host, int(port)), H).serve_forever()
 
 
 def main() -> None:
@@ -587,8 +632,12 @@ def main() -> None:
     ap.add_argument("--idem-ttl-days", type=float, default=30, help="forget completed keys after this many days")
     ap.add_argument("--forget-key", metavar="KEY",
                     help="delete one idempotency record (after checking the app by hand) and exit")
+    ap.add_argument("--tls-cert", type=Path, help="serve HTTPS with this certificate (PEM, may include the chain)")
+    ap.add_argument("--tls-key", type=Path, help="private key for --tls-cert (PEM, must be chmod 600)")
+    ap.add_argument("--tls-client-ca", type=Path,
+                    help="require client certificates signed by this CA (mutual TLS)")
     ap.add_argument("--allow-remote", action="store_true",
-                    help="allow --serve on a non-loopback address (only behind TLS / an SSH tunnel)")
+                    help="allow plain-HTTP --serve on a non-loopback address (only behind a TLS proxy / SSH tunnel)")
     a = ap.parse_args()
 
     if a.forget_key:
@@ -602,8 +651,16 @@ def main() -> None:
     runner = Runner(load_guide(a.guide), None if a.no_audit else a.audit_dir)
     runner.ad.trace = a.trace
     if a.serve:
+        if bool(a.tls_cert) != bool(a.tls_key):
+            ap.error("--tls-cert and --tls-key go together")
+        if a.tls_client_ca and not a.tls_cert:
+            ap.error("--tls-client-ca needs --tls-cert/--tls-key")
+        tls = tls_context(a.tls_cert, a.tls_key, a.tls_client_ca) if a.tls_cert else None
+        desc = (f"cert {a.tls_cert}, TLS 1.2+, client certificates "
+                + (f"required (CA {a.tls_client_ca})" if a.tls_client_ca else "not required")) if tls else ""
         token, source = load_or_create_token(a.token_file)
-        return serve(runner, a.serve, token, source, a.allow_remote, IdempotencyStore(a.idem_db, a.idem_ttl_days))
+        return serve(runner, a.serve, token, source, a.allow_remote, IdempotencyStore(a.idem_db, a.idem_ttl_days),
+                     tls, desc)
     if not a.action:
         ap.error("action is required unless --serve")
     params = dict(p.split("=", 1) for p in a.params)

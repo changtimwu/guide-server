@@ -53,6 +53,8 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: order-20261210-00
 curl -s -H "Authorization: Bearer $TOKEN" 127.0.0.1:8765/runs/order-20261210-0001
 ```
 
+To serve HTTPS instead, for example to another machine on the LAN, see [TLS](#tls).
+
 The same runner also works as a one-shot CLI, which is handy while writing a guide. That mode has no idempotency
 keys.
 
@@ -100,8 +102,34 @@ Every request needs `Authorization: Bearer <token>`.
 - The server refuses to start if the token file is readable by other users or the token is shorter than 16
   characters.
 - Tokens are compared in constant time and never logged.
-- It binds to loopback only. A non-loopback address such as `0.0.0.0` is refused unless you pass `--allow-remote`,
-  because plain HTTP would expose the token. Use that only behind a TLS proxy or an SSH tunnel.
+- Without TLS it binds to loopback only. A non-loopback address such as `0.0.0.0` is refused, because plain HTTP
+  would expose the token. You can override this with `--allow-remote`, but only behind a TLS proxy or an SSH tunnel.
+
+### TLS
+
+Pass a certificate and key to serve HTTPS. With TLS on, a non-loopback address is allowed.
+
+```bash
+# private CA + server cert (localhost, 127.0.0.1, ::1 + any extra names) + client cert; keys 0600
+scripts/make-dev-certs.sh ~/.config/guide-server/tls DNS:trader-mac.local IP:192.168.1.20
+
+TLS=~/.config/guide-server/tls
+uv run runner/rpa_runner.py guides/mocktrader.yaml --serve 0.0.0.0:8765 \
+  --tls-cert $TLS/server.crt --tls-key $TLS/server.key
+curl -s --cacert $TLS/ca.crt -H "Authorization: Bearer $TOKEN" https://trader-mac.local:8765/actions
+```
+
+- **TLS 1.2 or newer only.** Older clients fail the handshake.
+- **Key permissions.** The server refuses to start if the key file is readable by other users, or if the
+  certificate and key don't match.
+- **Mutual TLS (optional).** `--tls-client-ca ca.crt` makes every client present a certificate signed by that CA,
+  e.g. `curl --cert client.crt --key client.key`. The bearer token is still required on top.
+- **Handshakes don't block the server.** They run in each connection's thread with a 30-second socket timeout, so
+  a slow or silent client can't hold up other requests.
+- **Bad connections are logged in one line.** Failed handshakes, such as an untrusted certificate or plain HTTP
+  sent to the TLS port, are logged as `connection rejected: …`.
+- **Your own CA.** `scripts/make-dev-certs.sh` makes a private CA for tests or a small LAN. Give clients `ca.crt`
+  to trust. For anything wider, use certificates from your organisation's CA.
 
 ### Idempotency keys
 
@@ -139,7 +167,9 @@ Keys are stored in SQLite at `--idem-db` (default `~/.local/state/guide-server/i
 |---|---|---|
 | `--serve HOST:PORT` | | Start the Guide Server |
 | `--token-file PATH` | `~/.config/guide-server/token` | Overridden by `$GUIDE_SERVER_TOKEN` |
-| `--allow-remote` | off | Allow binding a non-loopback address |
+| `--tls-cert PATH` / `--tls-key PATH` | | Serve HTTPS (PEM; the key must be `0600`) |
+| `--tls-client-ca PATH` | | Require client certificates signed by this CA (mTLS) |
+| `--allow-remote` | off | Allow binding a non-loopback address over plain HTTP (behind a TLS proxy only) |
 | `--idem-db PATH` | `~/.local/state/guide-server/idempotency.sqlite3` | Idempotency store |
 | `--idem-ttl-days N` | 30 | Purge completed keys after N days |
 | `--forget-key KEY` | | Delete one key record and exit |
@@ -258,12 +288,16 @@ Run on macOS 26 with agent-desktop 1.4.0 against MockTrader. All runs were headl
 | Commit click errors after clicking (K6)¹ | 422 with `after_commit: true`, no cleanup, one order placed; retried K6 replayed with no second order |
 | Commit click errors before clicking (K7)¹ | Same 422; cleanup skipped so the dialog stays open for a person; no order placed; retry replayed |
 | Storage | Idempotency DB and its WAL files are `0600` |
+| TLS | HTTPS with a trusted CA → 200 (by IP and as `localhost`); wrong token over HTTPS → 401; untrusted CA → client verify error; plain HTTP to the TLS port → reset; TLS 1.1 client → refused; a silent client holding a connection doesn't delay other requests; `0.0.0.0` bind allowed with TLS, still refused without; world-readable key, cert without key, and mismatched cert/key → refused at startup; no TLS flags → plain HTTP as before; token absent from logs |
+| mTLS | `--tls-client-ca`: no client certificate → `certificate required` alert; with client certificate → 200 |
 
 ¹ These errors were injected with a test wrapper, because MockTrader never fails a click by itself.
 
 ## Known limits
 
-- Plain HTTP, no TLS, and a single shared token: no per-client tokens or rotation.
+- A single shared token: no per-client tokens or rotation. TLS certificates are reloaded only on restart.
+- TLS was tested on the API calls; no order has been placed over HTTPS yet (MockTrader was off-screen during that
+  run). The order path itself is the same as over HTTP.
 - The runner assumes one app window; there is no `--window-id` selection yet.
 - Idempotency covers the Guide Server only, not the one-shot CLI.
 - After an error at the commit step, the app may be left with a dialog open. This is by design, until a person
@@ -366,5 +400,6 @@ and uploads.
 | `runner/rpa_runner.py` | The runner and Guide Server. Python, run with `uv run`; PyYAML comes from the inline script metadata |
 | `guides/mocktrader.yaml` | Guide for MockTrader: `buy` and `read_orders` |
 | `mock-app/MockTrader.swift`, `mock-app/build.sh` | Mock AppKit order-entry app: symbol/qty/price, 買進, a 確認送出/取消 confirmation sheet, result label, history, and a 模擬休市 checkbox |
+| `scripts/make-dev-certs.sh` | Makes a private CA, a Guide Server certificate and a client certificate for TLS / mTLS |
 | `scripts/launch-teams-a11y.sh` | Starts Teams with WebView2 renderer accessibility |
 | `scripts/ax-manual-accessibility.swift` | Sets `AXManualAccessibility` on given PIDs. Works for Electron apps, not Teams' WebView2 |
