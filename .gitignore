@@ -1,2 +1,5 @@
 iana.png
 *.png
+runs/
+mock-app/build/
+__pycache__/

@@ -255,6 +255,70 @@ and one command can't pass the ref it found to the next. The runner is also wher
 - **Keep an audit trail.** Run with `--trace` and keep a screenshot of the confirmation screen for every order.
 - **Prefer an official broker API** if one exists; driving the app's screens makes sense when the app is the only way in.
 
+### Prototype runner
+
+A working prototype of this design is in the repo, tested end to end against a mock trading app:
+
+| Path | What |
+|---|---|
+| `runner/rpa_runner.py` | The runner. Python, run with `uv run` (PyYAML comes from the script's inline metadata). |
+| `guides/mocktrader.yaml` | Guide for the mock app: `buy` and `read_orders` actions. |
+| `mock-app/MockTrader.swift`, `mock-app/build.sh` | Fake native AppKit order-entry app: symbol, quantity, price, 買進, a 確認送出/取消 confirmation sheet, result label, order history, and a 模擬休市 checkbox to simulate a closed market. No network, no real orders. |
+
+```bash
+./mock-app/build.sh && open mock-app/build/MockTrader.app
+
+uv run runner/rpa_runner.py guides/mocktrader.yaml buy symbol=2330 qty=1000 price=1050 --dry-run
+uv run runner/rpa_runner.py guides/mocktrader.yaml buy symbol=2330 qty=1000 price=1050
+uv run runner/rpa_runner.py guides/mocktrader.yaml read_orders
+
+# or as a local service for the main control system (one job at a time; no auth, so bind to 127.0.0.1)
+uv run runner/rpa_runner.py guides/mocktrader.yaml --serve 127.0.0.1:8765
+curl -s 127.0.0.1:8765/actions
+curl -s -X POST 127.0.0.1:8765/run -d '{"action":"buy","params":{"symbol":"2454","qty":"50","price":"1200"}}'
+```
+
+Output is one JSON result: `ok`, `committed`, per-step timings and details, `error`
+(`reason`, `detail`, `after_commit`) and `audit` (screenshot paths under `runs/`). The exit code is 0 or 1; over HTTP
+the status is 200 or 422, and 409 while another run is in progress.
+
+**Guide step types:** `precheck` (`exists` / `absent`), `set_value`, `verify` (`value_equals` / `value_contains`),
+`click`, `wait` (`appears` / `gone`, with `timeout_ms` and `fail_if`), `verify_dialog_shows`, `read`. Mark the
+irreversible step with `commit: true`. `on_abort` lists `click_if_present` cleanup steps.
+**Element lookup keys:** `role`, `name`, `native_id`, `text`, `value`, `surface`, `exact`, `states`, `within`
+(another element to search inside), `pick: first|last` (only when duplicates are expected; otherwise more than one
+match aborts).
+
+**What the runner enforces:**
+- Parameter rules (`pattern`, `type`, `min`, `max`, `allowed`) and product limits (e.g. `qty × price ≤ 2,000,000`),
+  checked before the app is touched.
+- Every element is looked up fresh; zero or several matches abort instead of guessing.
+- Every field is read back after it's set; the confirmation dialog's text is checked before the commit.
+- `--dry-run` runs everything up to the `commit` step, takes a screenshot, then runs `on_abort`, which cancels the
+  dialog.
+- The commit step is never retried. Success has to be proven by the next `wait` (e.g. 委託成功 appears).
+- An unexpected state, such as a `fail_if` element appearing, aborts the run. `on_abort` then cleans up, unless the
+  commit already happened (`after_commit: true` means a person must check).
+- `requires.headed: true` in a guide switches to physical input (`--headed`, and `type` instead of `set-value`).
+
+**Test results** (macOS, agent-desktop 1.4.0, MockTrader, all headless):
+
+| Test | Result |
+|---|---|
+| Bad params: qty over max, notional over limit, bad symbol, missing param, unknown action | Rejected before touching the app |
+| `--dry-run` buy | All fields set and checked, dialog checked, commit skipped, 取消 clicked → app shows 已取消 |
+| Real buy | 確認送出 `delivered_verified`, 委託成功 #1 seen, history `#1 買進 2330 x1000 @ 1050`. About 7 s end to end. |
+| Market closed (模擬休市 on) | Aborted with `unexpected_state` (`closed_alert` appeared), cleanup clicked 好, nothing ordered |
+| HTTP server | `GET /actions`, `POST /run` → order #2, over-limit request → 422 |
+
+**Known limits of the prototype:** no authentication on the HTTP server; one app window assumed (no `--window-id`
+selection yet); `wait` polls `find` every 300 ms; no idempotency key, so the caller must not resend a request whose
+outcome is unknown. Check `read_orders` first.
+
+**Gotcha found while testing:** agent-desktop sees no app windows while the **screen is locked**
+(`list-windows` shows `accessible: false` for every window, even Finder's). An unattended runner needs an unlocked
+session, e.g. a dedicated machine or an `agent-desktop sandbox` VM.
+
 ## Privacy
 
 Snapshots contain everything the app shows: chat names, message text, presence, and in this test the full text of a
@@ -262,6 +326,8 @@ pinned message holding internal credentials. Treat snapshot, `find`, screenshot 
 out of logs, issues and uploads. The upstream README warns about this too.
 
 ## Files
+
+- `runner/`, `guides/`, `mock-app/`: the RPA prototype, see [Prototype runner](#prototype-runner).
 
 - `scripts/launch-teams-a11y.sh` starts Teams with WebView2 renderer accessibility forced on.
 - `scripts/ax-manual-accessibility.swift` sets `AXManualAccessibility` / `AXEnhancedUserInterface` on given PIDs.
