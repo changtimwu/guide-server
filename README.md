@@ -19,7 +19,7 @@ The **Guide Server** lets a control system run fixed actions in a native desktop
         ▼                                       Guide Server  (runner/rpa_runner.py --serve)
  guides/<app>.yaml  ◄── human reviews            checks params and limits → for each step:
  (element lookups + steps + checks)              find element → act → verify
-                                                   │  shells out to agent-desktop
+                                                   │  driver: shells out to agent-desktop
                                                    ▼
                                                 desktop app (accessibility tree, no screenshots)
 ```
@@ -176,6 +176,30 @@ Keys are stored in SQLite at `--idem-db` (default `~/.local/state/guide-server/i
 | `--audit-dir DIR` / `--no-audit` | `runs/` | Screenshots of the confirmation and abort screens |
 | `--trace PATH` | | agent-desktop trace (JSONL) |
 
+## Drivers
+
+The runner core handles parameters, limits, steps, commit and abort rules, and idempotency. It never calls a UI
+tool directly: it goes through a **driver**, chosen by the guide's `driver:` key.
+
+| Driver | Status | Drives |
+|---|---|---|
+| `desktop` (default) | ✅ | Native apps through agent-desktop (OS accessibility tree) |
+| `browser` | planned ([#1](https://github.com/changtimwu/agent-desktop-exp/issues/1)) | Web apps through agent-browser |
+
+A driver implements a small interface (`runner/drivers/base.py`):
+
+| Method | Does |
+|---|---|
+| `find(locator, within)` | Return every match right now |
+| `click(match)` | Click it, and report whether the effect was verified |
+| `set_value(match, value)` | Replace the element's value |
+| `dialog_text(surfaces)` | Text of the open dialog, for `verify_dialog_shows` |
+| `screenshot(path)` | Save an audit screenshot |
+| `current_url()` | The page URL, for web drivers |
+
+It declares which locator keys it understands. Every element in a guide is checked against that list when the
+guide loads, so a guide using a key the driver doesn't support fails at startup, not in the middle of an order.
+
 ## Writing a guide
 
 A guide stores **how to find elements, never refs**. agent-desktop refs (`@snap:e5`) belong to one snapshot and go
@@ -270,7 +294,16 @@ early.
 
 ## Test results
 
-Run on macOS 26 with agent-desktop 1.4.0 against MockTrader. All runs were headless.
+**Runner core, no GUI:** `uv run --with pyyaml --with pytest pytest tests/` runs the runner against an in-memory
+fake trading app driver, `tests/test_runner_core.py` (13 tests):
+- real buy and dry run;
+- parameter and limit guards;
+- market-closed abort with cleanup;
+- commit-click errors, before and after the click;
+- guide load errors: unknown driver, unsupported locator key, bad `within`.
+
+**MockTrader:** run on macOS 26 with agent-desktop 1.4.0. All runs were headless. The whole table below was
+rerun after the driver refactor, with the same results.
 
 | Test | Result |
 |---|---|
@@ -396,7 +429,9 @@ and uploads.
 
 | Path | What |
 |---|---|
-| `runner/rpa_runner.py` | The runner and Guide Server. Python, run with `uv run`; PyYAML comes from the inline script metadata |
+| `runner/rpa_runner.py` | The runner core and Guide Server. Python, run with `uv run`; PyYAML comes from the inline script metadata |
+| `runner/drivers/` | `base.py`: driver interface, `Abort`, `Match`; `desktop.py`: the agent-desktop driver |
+| `tests/test_runner_core.py` | Runner core tests with a fake driver (no GUI) |
 | `guides/mocktrader.yaml` | Guide for MockTrader: `buy` and `read_orders` |
 | `mock-app/MockTrader.swift`, `mock-app/build.sh` | Mock AppKit order-entry app: symbol/qty/price, 買進, a 確認送出/取消 confirmation sheet, result label, history, and a 模擬休市 checkbox |
 | `scripts/make-dev-certs.sh` | Makes a private CA, a Guide Server certificate and a client certificate for TLS / mTLS |

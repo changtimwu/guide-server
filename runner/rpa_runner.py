@@ -29,7 +29,6 @@ import secrets
 import socket
 import ssl
 import sqlite3
-import subprocess
 import sys
 import threading
 import urllib.parse
@@ -43,79 +42,9 @@ from typing import Any
 
 import yaml
 
-AGENT_DESKTOP = os.environ.get("AGENT_DESKTOP", "agent-desktop")
+from drivers import Abort, Driver, Match, make_driver
+
 POLL_S = 0.3
-
-
-class Abort(Exception):
-    """Stop the run. `reason` is machine-readable, `detail` is for humans."""
-
-    def __init__(self, reason: str, detail: str = "", data: Any = None):
-        super().__init__(f"{reason}: {detail}")
-        self.reason, self.detail, self.data = reason, detail, data
-
-
-# --------------------------------------------------------------------------- agent-desktop wrapper
-
-
-class AgentDesktop:
-    def __init__(self, app: str, headed: bool, trace: Path | None):
-        self.app, self.headed, self.trace = app, headed, trace
-
-    def run(self, *args: str, stdin: str | None = None, headed: bool | None = None, timeout: float = 60) -> dict:
-        cmd = [AGENT_DESKTOP]
-        if self.headed if headed is None else headed:
-            cmd.append("--headed")
-        cmd += list(args)
-        if self.trace:
-            cmd += ["--trace", str(self.trace)]
-        p = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
-        try:
-            return json.loads(p.stdout)
-        except json.JSONDecodeError:
-            raise Abort("agent_desktop_bad_output", f"{' '.join(cmd[:3])}…: {p.stdout[:200]} {p.stderr[:200]}")
-
-    def find(self, loc: dict, root_ref: str | None = None) -> list[dict]:
-        args = ["find"]
-        if loc.get("window_id"):
-            args += ["--window-id", loc["window_id"]]
-        else:
-            args += ["--app", self.app]
-        for key, flag in (("role", "--role"), ("name", "--name"), ("native_id", "--native-id"),
-                          ("text", "--text"), ("value", "--value"), ("surface", "--surface")):
-            if loc.get(key) is not None:
-                args += [flag, str(loc[key])]
-        if loc.get("exact"):
-            args.append("--exact")
-        for st in loc.get("states", []):
-            args += ["--state", st]
-        if root_ref:
-            args += ["--root", root_ref]
-        env = self.run(*args, headed=False)
-        if not env.get("ok"):
-            code = env.get("error", {}).get("code")
-            # No matching window/surface yet counts as "not found" for polling purposes.
-            if code in ("NOT_FOUND", "ELEMENT_NOT_FOUND", "WINDOW_NOT_FOUND", "SURFACE_NOT_FOUND",
-                        "APP_NOT_FOUND", "ACTION_NOT_SUPPORTED"):
-                return []
-            raise Abort("find_failed", json.dumps(env.get("error"), ensure_ascii=False)[:400])
-        return env["data"].get("matches", [])
-
-    def snapshot_text(self, surface: str) -> str:
-        env = self.run("snapshot", "--app", self.app, "--surface", surface, "--compact", headed=False)
-        if not env.get("ok"):
-            return ""
-        out: list[str] = []
-
-        def walk(n: dict) -> None:
-            for k in ("name", "value", "description"):
-                if n.get(k):
-                    out.append(str(n[k]))
-            for c in n.get("children", []):
-                walk(c)
-
-        walk(env["data"].get("tree", {}))
-        return "\n".join(out)
 
 
 # --------------------------------------------------------------------------- runner
@@ -150,9 +79,16 @@ class Runner:
     def __init__(self, guide: dict, audit_dir: Path | None = None):
         self.guide = guide
         self.elements: dict[str, dict] = guide.get("elements", {})
-        req = guide.get("requires", {}) or {}
         self.audit_dir = audit_dir
-        self.ad = AgentDesktop(guide["app"], bool(req.get("headed")), None)
+        self.driver: Driver = make_driver(guide)
+        self.validate()
+
+    def validate(self) -> None:
+        """Fail at load time, not mid-run: every locator key must be one the driver supports."""
+        for key, loc in self.elements.items():
+            self.driver.check_locator(key, loc)
+            if loc.get("within") and loc["within"] not in self.elements:
+                raise Abort("guide_error", f"element '{key}': within '{loc['within']}' is not an element")
 
     # ---- element resolution -------------------------------------------------
 
@@ -161,23 +97,21 @@ class Runner:
             raise Abort("guide_error", f"unknown element '{key}'")
         return fill(self.elements[key], params)
 
-    def matches(self, key: str, params: dict) -> list[dict]:
+    def matches(self, key: str, params: dict) -> list[Match]:
         loc = self.locator(key, params)
-        root_ref = None
-        if loc.get("within"):
-            root_ref = self.resolve(loc["within"], params)
-        return self.ad.find(loc, root_ref)
+        within = self.resolve(loc["within"], params) if loc.get("within") else None
+        return self.driver.find(loc, within)
 
-    def resolve(self, key: str, params: dict) -> str:
-        """Return a fresh ref for exactly one element; fail closed on zero or many."""
+    def resolve(self, key: str, params: dict) -> Match:
+        """Return exactly one freshly found element; fail closed on zero or many."""
         loc = self.locator(key, params)
         found = self.matches(key, params)
         pick = loc.get("pick")  # "first" / "last" only if the guide author says duplicates are expected
         if not found:
             raise Abort("element_missing", f"'{key}' not found", loc)
         if len(found) > 1 and pick not in ("first", "last"):
-            raise Abort("element_ambiguous", f"'{key}' matched {len(found)} elements", [m.get("ref_id") for m in found])
-        return (found[-1] if pick == "last" else found[0])["ref_id"]
+            raise Abort("element_ambiguous", f"'{key}' matched {len(found)} elements", [m.ref for m in found])
+        return found[-1] if pick == "last" else found[0]
 
     def wait_for(self, key: str, params: dict, timeout_ms: int, gone: bool = False,
                  fail_if: list[str] | None = None) -> None:
@@ -195,22 +129,12 @@ class Runner:
 
     # ---- actions ------------------------------------------------------------
 
-    def act(self, verb: str, ref: str, value: str | None = None) -> dict:
-        args = [verb, ref] + (["--stdin"] if value is not None else [])
-        env = self.ad.run(*args, stdin=value)
-        if not env.get("ok"):
-            err = env.get("error", {})
-            raise Abort("action_failed", f"{verb} {ref}: {err.get('code')} {err.get('message', '')[:200]}",
-                        {"retry": err.get("disposition", {}).get("retry")})
-        return env.get("data", {})
-
     def screenshot(self, label: str, result: RunResult) -> None:
         if not self.audit_dir:
             return
         self.audit_dir.mkdir(parents=True, exist_ok=True)
         path = self.audit_dir / f"{datetime.now():%Y%m%d-%H%M%S}-{result.action}-{label}.png"
-        env = self.ad.run("screenshot", "--app", self.ad.app, str(path), headed=False)
-        if env.get("ok"):
+        if self.driver.screenshot(path):
             result.audit.append(str(path))
 
     # ---- guard rails --------------------------------------------------------
@@ -293,7 +217,7 @@ class Runner:
             try:
                 if verb == "click_if_present":
                     if self.matches(arg, params):
-                        self.act("click", self.resolve(arg, params))
+                        self.driver.click(self.resolve(arg, params))
                         result.steps.append({"step": "cleanup", "clicked": arg})
             except Abort as e:
                 result.steps.append({"step": "cleanup_failed", "detail": e.detail})
@@ -308,15 +232,13 @@ class Runner:
                     raise Abort("precheck_failed", f"'{key}' is present")
             return None
         if verb == "set_value":
-            ref = self.resolve(arg["target"], params)
-            verb_ad = "type" if self.ad.headed else "set-value"
-            self.act(verb_ad, ref, str(arg["value"]))
+            self.driver.set_value(self.resolve(arg["target"], params), str(arg["value"]))
             return None
         if verb == "verify":
             loc_matches = self.matches(arg["target"], params)
             if len(loc_matches) != 1:
                 raise Abort("verify_failed", f"'{arg['target']}' matched {len(loc_matches)}")
-            actual = (loc_matches[0].get("value") or "").strip()
+            actual = (loc_matches[0].value or "").strip()
             if "value_equals" in arg and actual != str(arg["value_equals"]):
                 raise Abort("verify_failed", f"'{arg['target']}' value {actual!r} != {arg['value_equals']!r}")
             if "value_contains" in arg and str(arg["value_contains"]) not in actual:
@@ -324,12 +246,11 @@ class Runner:
             return f"value={actual!r}"
         if verb == "click":
             target = arg["target"] if isinstance(arg, dict) else arg
-            data = self.act("click", self.resolve(target, params))
-            delivery = data.get("disposition", {}).get("delivery")
-            if commit and delivery != "delivered_verified":
+            res = self.driver.click(self.resolve(target, params))
+            if commit and not res.verified:
                 # Not an error by itself; the following wait must prove the outcome. Never retry a commit.
-                return f"delivery={delivery} (outcome must be proven by next step)"
-            return f"delivery={delivery}"
+                return f"{res.detail} (outcome must be proven by next step)"
+            return res.detail
         if verb == "wait":
             key = arg.get("appears") or arg.get("gone")
             self.wait_for(key, params, int(arg.get("timeout_ms", 5000)), gone="gone" in arg,
@@ -337,8 +258,7 @@ class Runner:
             return None
         if verb == "verify_dialog_shows":
             texts = arg if isinstance(arg, list) else arg["contains"]
-            surfaces = ["sheet", "alert"] if isinstance(arg, list) else arg.get("surfaces", ["sheet", "alert"])
-            blob = "\n".join(self.ad.snapshot_text(s) for s in surfaces)
+            blob = self.driver.dialog_text(None if isinstance(arg, list) else arg.get("surfaces"))
             missing = [t for t in texts if str(t) not in blob]
             if missing:
                 raise Abort("verify_failed", f"dialog does not show {missing}", blob[:400])
@@ -346,7 +266,7 @@ class Runner:
             return f"dialog shows {texts}"
         if verb == "read":
             found = self.matches(arg["target"], params)
-            val = (found[0].get("value") or found[0].get("name")) if found else None
+            val = (found[0].value or found[0].name) if found else None
             return f"{arg['target']}={val!r}"
         raise Abort("guide_error", f"unknown step '{verb}'")
 
@@ -648,8 +568,11 @@ def main() -> None:
         store.release(a.forget_key)
         print(json.dumps({"forgot": a.forget_key, "was": rec["status"]}, ensure_ascii=False))
         return
-    runner = Runner(load_guide(a.guide), None if a.no_audit else a.audit_dir)
-    runner.ad.trace = a.trace
+    try:
+        runner = Runner(load_guide(a.guide), None if a.no_audit else a.audit_dir)
+    except Abort as e:
+        sys.exit(f"{a.guide}: {e.detail}")
+    runner.driver.trace = a.trace
     if a.serve:
         if bool(a.tls_cert) != bool(a.tls_key):
             ap.error("--tls-cert and --tls-key go together")
