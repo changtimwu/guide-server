@@ -3,3 +3,6 @@ iana.png
 runs/
 mock-app/build/
 __pycache__/
+
+# internal spec of the Windows mock (ipevolabs), kept local only
+docs/nursing-mock-export.md

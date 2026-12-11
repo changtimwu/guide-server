@@ -1,0 +1,101 @@
+# DRAFT guide for the WPF nursing-record mock (ipevolabs/win-uiauto, legacy_mock/), driven on Windows through
+# agent-desktop (UI Automation). It is written in the syntax we want, so it does NOT load yet: the checker lists the
+# missing features (see the planning issue). Nothing here was run against the app; the names come from its spec.
+#
+# Run the mock and the Guide Server in the signed-in user's desktop session (a terminal on the desktop). From a
+# service, SSH or any other session-0 process, UI Automation sees no windows at all.
+#
+# Every control is found by AutomationId (native_id), never by its zh-TW text. Parameters use ids too
+# (shift D/E/N, category general/vitals/…), so the API stays language-neutral.
+app: powershell                       # the mock is XAML hosted by Windows PowerShell 5.1, not its own .exe
+window: { native_id: NursingMainWindow }   # NEW: pick the app window by id (the PowerShell console is in the same app)
+requires:
+  headed: false                       # to check on Windows: do Invoke / Value / SelectionItem work in the background?
+
+elements:
+  main_window:    { native_id: NursingMainWindow }
+  login_user:     { native_id: loginUser }
+  patient_list:   { native_id: patientList }
+  # NEW: placeholders in locators. The list item's AutomationId IS the chart number, the row's IS the record id
+  patient_item:   { native_id: "{chart_no}", within: patient_list }
+  chart_no_label: { native_id: ptChartNo }
+  record_grid:    { native_id: recordGrid }
+  record_row:     { native_id: "{record_id}", within: record_grid }
+  edit_id:        { native_id: editId }                  # empty for a new record
+  time_box:       { native_id: recordTime }
+  shift_combo:    { native_id: shiftCombo }
+  shift_item:     { native_id: "shift_{shift}" }          # exists in the UIA tree only while the drop-down is open
+  category_combo: { native_id: categoryCombo }
+  category_item:  { native_id: "cat_{category}" }
+  handoff_box:    { native_id: handoffCheck }
+  note_box:       { native_id: noteText }
+  new_button:     { native_id: btnNew }
+  save_button:    { native_id: btnSave }
+  save_ready:     { native_id: btnSave, states: [enabled] }   # disabled for ~0.8 s while the mock "saves"
+  delete_button:  { native_id: btnDelete }
+  status:         { native_id: statusText }
+  # the delete confirmation: a Win32 MessageBox (#32770), a child of the main window. TO CHECK: how agent-desktop
+  # exposes it (an `alert` surface, or a child window), and whether its standard ids are stable
+  confirm_box:    { surface: alert, native_id: "65535" }    # the message text
+  confirm_yes:    { surface: alert, native_id: "6" }
+  confirm_no:     { surface: alert, native_id: "7" }
+  # things that must never be silently ignored
+  save_failed:    { native_id: statusText, text: "儲存失敗" }   # a safety net only: params are checked first
+  any_message:    { surface: alert }                         # e.g. a nav button's "not available" box
+
+actions:
+  add_record:
+    params:
+      - { name: chart_no, pattern: "[0-9]{7}" }
+      - { name: time,     pattern: "[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}" }   # yyyy/MM/dd HH:mm
+      - { name: shift,    allowed: [D, E, N] }                                         # 白班 / 小夜班 / 大夜班
+      - { name: category, allowed: [general, vitals, meds, education, wound] }
+      - { name: handoff,  allowed: ["yes", "no"] }
+      - { name: note,     pattern: "(?s)(?=.*\\S).{1,500}" }                           # not blank, at most 500
+    steps:
+      - precheck:  { exists: [login_user, patient_list, save_ready], absent: [confirm_box, any_message] }
+      - select:    { target: patient_item }                  # NEW on desktop: SelectionItem.Select
+      - verify:    { target: chart_no_label, value_contains: "{chart_no}" }
+      - click:     { target: new_button }                    # selecting the same patient again doesn't clear
+      - verify:    { target: edit_id, value_equals: "" }     # so the save below creates, never overwrites
+      - set_value: { target: time_box, value: "{time}" }
+      - verify:    { target: time_box, value_equals: "{time}" }
+      - select:    { target: shift_item, open: shift_combo } # NEW: expand the combo first, then select the item
+      - select:    { target: category_item, open: category_combo }
+      - check:     { target: handoff_box, checked: "{handoff}" }   # NEW: TogglePattern, idempotent
+      - set_value: { target: note_box, value: "{note}" }
+      - verify:    { target: note_box, value_equals: "{note}" }
+      - click:     { target: save_button }
+        commit: true                                         # --dry-run stops here; nothing is written
+      - wait:      { appears: save_ready, timeout_ms: 10000, fail_if: [save_failed] }
+      - verify:    { target: edit_id, value_matches: "^NR[0-9]{4}$" }   # NEW: regex check
+      - read:      { target: edit_id }                       # the new record id, e.g. NR0006
+    on_abort:
+      - click_if_present: confirm_no
+
+  delete_record:
+    params:
+      - { name: chart_no,  pattern: "[0-9]{7}" }
+      - { name: record_id, pattern: "NR[0-9]{4}" }
+    steps:
+      - precheck:  { exists: [login_user, patient_list], absent: [confirm_box, any_message] }
+      - select:    { target: patient_item }
+      - select:    { target: record_row }                    # missing row → element_missing, nothing deleted
+      - verify:    { target: edit_id, value_equals: "{record_id}" }
+      - click:     { target: delete_button }
+      - wait:      { appears: confirm_yes, timeout_ms: 5000 }
+      - verify_dialog_shows: ["{record_id}"]                 # the box must name the record we mean
+      - click:     { target: confirm_yes }
+        commit: true
+      - wait:      { gone: record_row, timeout_ms: 5000 }
+    on_abort:
+      - click_if_present: confirm_no
+
+  read_records:
+    params:
+      - { name: chart_no, pattern: "[0-9]{7}" }
+    steps:
+      - precheck:  { exists: [login_user, patient_list], absent: [confirm_box, any_message] }
+      - select:    { target: patient_item }
+      - verify:    { target: chart_no_label, value_contains: "{chart_no}" }
+      - read:      { target: record_grid }                   # TO CHECK: what agent-desktop returns for a DataGrid
