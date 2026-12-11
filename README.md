@@ -220,7 +220,7 @@ tool directly: it goes through a **driver**, chosen by the guide's `driver:` key
 | Driver | Status | Drives |
 |---|---|---|
 | `desktop` (default) | ✅ | Native apps through agent-desktop (OS accessibility tree) |
-| `browser` | ✅ prototype ([#1](https://github.com/changtimwu/agent-desktop-exp/issues/1)) | Web apps through agent-browser (headless Chrome) |
+| `browser` | ✅ prototype ([#1](https://github.com/changtimwu/guide-server/issues/1)) | Web apps through agent-browser (Chrome) |
 
 A driver implements a small interface (`runner/drivers/base.py`):
 
