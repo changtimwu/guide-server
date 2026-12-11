@@ -15,7 +15,7 @@ The **Guide Server** lets a control system run fixed actions in a native desktop
 | App | Driver | How it is reached |
 |---|---|---|
 | 🖥️ **Native desktop app** (AppKit, Qt, Electron, WebView …) | `desktop` | The OS accessibility tree, through agent-desktop |
-| 🌐 **Web app** | `browser` | Chrome, through agent-browser: either a separate headless browser the server starts, or **the Chrome already open on your desktop**, with its logins (see [Using your existing Chrome](#using-your-existing-chrome)) |
+| 🌐 **Web app** | `browser` | Chrome, through agent-browser. Runs use a separate headless browser the server starts, logged in with **the login from the Chrome already open on your desktop** (`--import-login-from-chrome`, see [Using your existing Chrome](#using-your-existing-chrome)) or from a one-time manual login |
 
 ```
  ONE-TIME (LLM + agent-desktop/-browser)        RUNTIME (no LLM)
@@ -86,6 +86,8 @@ python3 -m http.server 8799 --bind 127.0.0.1 -d mock-web     # the mock page, in
 
 # log in once, in a browser window: type any 帳號, click 登入, then press Enter in the terminal
 uv run runner/rpa_runner.py guides/mockwebtrader.yaml --login-browser
+# … or, if you're already logged in to the site in your own Chrome (remote debugging on), copy that login:
+# uv run runner/rpa_runner.py guides/mockwebtrader.yaml --import-login-from-chrome
 
 uv run runner/rpa_runner.py guides/mockwebtrader.yaml --serve 127.0.0.1:8766
 
@@ -209,6 +211,8 @@ Keys are stored in SQLite at `--idem-db` (default `~/.local/state/guide-server/i
 | `--idem-ttl-days N` | 30 | Purge completed keys after N days |
 | `--forget-key KEY` | | Delete one key record and exit |
 | `--login-browser` | | Browser guides: open a browser window, wait while a person logs in, save the login, and exit |
+| `--import-login-from-chrome` | | Browser guides: copy the site's login from your running Chrome (remote debugging on), save it, and exit |
+| `--chrome-cdp PORT\|URL` | auto-detect | With `--import-login-from-chrome`: the Chrome DevTools endpoint to attach to |
 | `--audit-dir DIR` / `--no-audit` | `runs/` | Screenshots of the confirmation and abort screens |
 | `--trace PATH` | | agent-desktop trace (JSONL) |
 
@@ -302,7 +306,8 @@ When a native `confirm()` is part of the flow, the guide answers it with the `di
 the commit step (see `buy_native_confirm` in `guides/mockwebtrader.yaml`). The cleanup step
 `dismiss_dialog_if_present` closes any native dialog left open after an abort.
 
-**Login is a person's job.** Log in once, in a real browser window:
+**Login is a person's job.** Log in once, in a real browser window (or copy the login from your own Chrome, see
+[Using your existing Chrome](#using-your-existing-chrome)):
 
 ```bash
 uv run runner/rpa_runner.py guides/mockwebtrader.yaml --login-browser
@@ -335,31 +340,45 @@ compared with about 7 s through the desktop driver.
 
 ### Using your existing Chrome
 
-Your everyday Chrome already holds your logins. agent-browser can attach to it (`--auto-connect` or
-`--cdp <port>`), once remote debugging is turned on at `chrome://inspect/#remote-debugging`. Tested here with
-Chrome 158 and agent-browser 0.45:
+Your everyday Chrome already holds your logins. The Guide Server can copy the guide site's login from it, so you
+don't log in a second time:
 
-- ✅ **Attach and work in its own tab.** `tab new <url>` opens a new tab next to yours and leaves your tabs alone.
-- ✅ **Reuse its login.** The cookies and localStorage of **just the guide's origin** were read from that tab and
-  written to a `0600` login file. A dry run in the Guide Server's own headless browser then succeeded with no
-  separate login. Other sites' logins are never read.
-- ⚠️ **`--allowed-domains` is refused with `--auto-connect`** ("WebRTC containment cannot be installed before
-  existing page scripts run"). A run inside your own Chrome can't be limited to the guide's hosts by agent-browser;
-  only the runner's own `navigate` check applies.
-- ⚠️ **The browser is shared.** Your clicks, other tabs and extensions can get in a run's way, and a native dialog
+```bash
+# once: chrome://inspect/#remote-debugging → turn on remote debugging (click Allow if Chrome asks)
+uv run runner/rpa_runner.py guides/mockwebtrader.yaml --import-login-from-chrome
+# imported from Chrome to ~/.config/guide-server/browser-state/mockwebtrader.json (0600): 0 cookies, 1 origins;
+# runs will replay 0 cookies and 1 origins within allowed_domains      (the mock page keeps its login in localStorage)
+```
+
+- It attaches to your Chrome with agent-browser (`--auto-connect`; `--chrome-cdp PORT|URL` names the DevTools
+  endpoint instead), opens `start_url` in a **new tab**, and reads only what that page gets: its cookies, HttpOnly
+  ones included, and its origin's localStorage. **Other sites, your other tabs and sessionStorage are never read.**
+- It refuses to save while `logged_out_when` shows ("Chrome is not logged in to …"): log in there first.
+- The file is written like `--login-browser` writes it (`0600`, folder `0700`, replaced atomically), and runs
+  replay it the same way, in the server's own isolated browser. A running server picks it up on its next run.
+- Afterwards the tab is closed and agent-browser detaches. Chrome keeps running, with your tabs as they were.
+- While remote debugging is on, any program running as you can control that Chrome. Turn it off when you don't need
+  it.
+
+**Running inside your Chrome** instead, rather than copying the login, is possible with agent-browser but not
+built in. It makes sense only for logins that can't be copied, such as ones kept in sessionStorage or tied to the
+device. Tested with Chrome 158 and agent-browser 0.45:
+
+- `--allowed-domains` is refused with `--auto-connect` ("WebRTC containment cannot be installed before existing
+  page scripts run"), so a run inside your Chrome couldn't be limited to the guide's hosts by agent-browser.
+- The browser would be shared: your clicks, other tabs and extensions can get in a run's way, and a native dialog
   in the run's tab blocks it until answered.
-
-**Status:** these were tested with agent-browser directly. The Guide Server doesn't do either yet:
-
-- **Importing the login** from your Chrome would replace `--login-browser`, while runs stay in the isolated
-  browser. This is the recommended way.
-- **Running inside your Chrome** would be a guide setting such as `browser.attach: auto`. It makes sense only for
-  sessions that can't be copied, such as logins kept in sessionStorage or tied to the device.
 
 ### Runbook: web logins
 
-**First login.** On a machine with a display, run `rpa_runner.py <guide> --login-browser`, log in (including any
-2FA) and press Enter. It prints where it saved the login and how many cookies and origins will be replayed.
+**First login.** Either:
+
+- **Already logged in to the site in your Chrome?** Run `rpa_runner.py <guide> --import-login-from-chrome` (see
+  [Using your existing Chrome](#using-your-existing-chrome)).
+- **Otherwise**, on a machine with a display, run `rpa_runner.py <guide> --login-browser`, log in (including any
+  2FA) and press Enter.
+
+Both print where they saved the login and how many cookies and origins will be replayed.
 
 - `warning: nothing in this login is within allowed_domains` means the site keeps its login on a host the guide
   doesn't allow. Find that host and add it to `allowed_domains`.
@@ -369,8 +388,8 @@ Chrome 158 and agent-browser 0.45:
 **Check it.** Dry-run an action. `"ok": true` with the confirmation screen in `runs/` means the login works.
 
 **When the login expires**, runs fail with 422 `auth_expired` and the idempotency key is released. Nothing was
-committed. Run `--login-browser` again; the running server picks up the new file on its next run, with no
-restart. Then retry with the **same** key.
+committed. Run `--login-browser` or `--import-login-from-chrome` again; the running server picks up the new file
+on its next run, with no restart. Then retry with the **same** key.
 
 **A server with no display.** Log in on another machine with the same guide and copy the file over, keeping it
 private:
@@ -570,7 +589,7 @@ fake trading app driver, `tests/test_runner_core.py` (14 tests):
 **Guide checker, no GUI:** `tests/test_guide_schema.py` (36 tests). Both shipped guides are valid, every kind
 of problem is caught, and all problems are reported together.
 
-**Browser driver:** `tests/test_browser_driver.py` (36 tests) runs `mock-web/` in real headless Chrome through
+**Browser driver:** `tests/test_browser_driver.py` (39 tests) runs `mock-web/` in real headless Chrome through
 agent-browser. It is skipped if agent-browser is not installed.
 - Lookups: test id, role/name, substring match → ambiguous while `exact` → one, hidden element → absent, several
   CSS matches → not actionable.
@@ -595,6 +614,12 @@ agent-browser. It is skipped if agent-browser is not installed.
   - a closed browser gets the login again on the next run;
   - `--login-browser` (driven headless in the test) won't save until the login form is gone, saves `0600` in a
     `0700` folder, closes its window, and a run then works; `q` or end of input saves nothing.
+- `--import-login-from-chrome`, against a separate Chrome for Testing with remote debugging that stands in for
+  yours:
+  - while that Chrome is logged out → nothing saved; its tab is closed and Chrome keeps running;
+  - once logged in → only the site's cookie (HttpOnly and SameSite kept) and localStorage are saved, `0600`;
+    another site's cookie in the same Chrome is never read; its other tabs are untouched; a dry run then works;
+  - no Chrome listening → `chrome_attach_failed`, with a hint to turn on remote debugging.
 - Re-rendering and decoys (with the mock's 每次輸入後重建表單 switch, which swaps in a new copy of the order form
   100 ms after typing stops):
   - an old ref is looked up again and acted on (`re-found after a re-render`);
@@ -623,7 +648,7 @@ the MockTrader table below, automated for the web app:
 | mTLS | No client certificate → refused; with one → order placed |
 | Shutdown | SIGTERM closes the server's browser session; the token isn't in the log |
 
-All 99 tests passed 3 runs in a row, in about 65 s per run.
+All 102 tests pass, in about 75 s per run.
 
 **MockTrader:** run on macOS 26 with agent-desktop 1.4.0. All runs were headless. The whole table below was
 rerun after the driver refactor, with the same results.
@@ -687,8 +712,8 @@ app fails a click by itself.
   them.
 - **Prefer an official broker API** if one exists. Driving the app's screens makes sense when the app is the only
   way in.
-- **Login and 2FA** stay with a person (`--login-browser` for web apps). The guide only checks that the app is
-  logged in, and `logged_out_when` turns a login screen into `auth_expired`.
+- **Login and 2FA** stay with a person (`--login-browser` or `--import-login-from-chrome` for web apps). The guide
+  only checks that the app is logged in, and `logged_out_when` turns a login screen into `auth_expired`.
 - **When something unexpected happens, stop and alert.** An LLM may then diagnose the problem and propose a guide
   update for a person to approve. It must never place live orders itself.
 

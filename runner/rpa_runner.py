@@ -14,6 +14,8 @@ with no LLM at runtime.
       --tls-cert server.crt --tls-key server.key [--tls-client-ca ca.crt]      (HTTPS, optional mTLS)
   uv run runner/rpa_runner.py guides/mockwebtrader.yaml --login-browser
       (web apps: a person logs in once in a browser window; the login is saved 0600 and replayed by later runs)
+  uv run runner/rpa_runner.py guides/mockwebtrader.yaml --import-login-from-chrome [--chrome-cdp PORT]
+      (or copy the site's login from the Chrome you already use; it needs remote debugging turned on)
 
 The guide stores *lookups* (role / name / native_id / text / surface), never refs. Every step finds its
 element fresh, acts, and verifies. Anything unexpected aborts; nothing is ever improvised.
@@ -211,7 +213,8 @@ class Runner:
             if not result.commit_attempted and e.reason not in NOT_UI_REASONS and self.logged_out():
                 key = self.guide["logged_out_when"]
                 e = Abort("auth_expired", f"the app shows '{key}': the login has expired or was never saved. "
-                          "Log in again (browser guides: --login-browser); nothing was committed. "
+                          "Log in again (browser guides: --login-browser or --import-login-from-chrome); "
+                          "nothing was committed. "
                           f"[{e.reason}: {e.detail}]", e.data)
             result.error = {"reason": e.reason, "detail": e.detail, "data": e.data,
                             "after_commit": result.commit_attempted}
@@ -660,6 +663,66 @@ def login_browser(guide: dict, headed: bool = True, ask=input, say=print) -> Pat
         d.close()
 
 
+def import_login_from_chrome(guide: dict, cdp: str | None = None, say=print) -> Path | None:
+    """Copy the guide site's login from a Chrome that is already running (the person's everyday browser), so there
+    is no separate --login-browser step. Runs stay in their own isolated browser.
+
+    Attaches with agent-browser (--auto-connect, or --cdp <port|url>), opens start_url in a NEW tab, and reads only
+    what that page gets: its cookies (HttpOnly included) and its origin's localStorage. Other sites, other tabs and
+    sessionStorage are never read. The tab is closed and the session detached afterwards; Chrome keeps running.
+    Refuses to save while `logged_out_when` shows. Returns the saved path, or None if Chrome isn't logged in.
+    """
+    b = guide.get("browser") or {}
+    run_driver = make_driver(guide)
+    if not isinstance(run_driver, BrowserDriver):
+        raise Abort("guide_error", "--import-login-from-chrome needs a browser guide")
+    # no allowed_domains: agent-browser refuses them on an attached browser (they can't be installed into pages
+    # that are already open); nothing is navigated except start_url, which the guide check keeps inside them
+    imp_guide = {**guide, "browser": {**b, "session": f"{run_driver.session}-import", "allowed_domains": [],
+                                      "headed": False}}
+    imp_guide["browser"].pop("state", None)
+    checker = Runner(imp_guide)
+    d: BrowserDriver = checker.driver  # type: ignore[assignment]
+    d.replay_state = False
+    d.attach = ["--cdp", cdp] if cdp else ["--auto-connect"]
+    key = guide.get("logged_out_when")
+    tab = None
+    try:
+        try:
+            tab = d.run("tab", "new", run_driver.start_url).get("tabId")
+        except Abort as e:
+            raise Abort("chrome_attach_failed",
+                        f"could not attach to Chrome: {e.detail}. Is Chrome running with remote debugging on "
+                        "(chrome://inspect/#remote-debugging, then click Allow)? Or pass --chrome-cdp PORT") from None
+        try:
+            d.run("wait", "--load", "load")
+        except Abort:
+            pass  # a slow page: the checks below still decide
+        d.begin_run()
+        if key and checker.logged_out():
+            say(f"Chrome is not logged in to {guide['app']} ('{key}' is on {run_driver.start_url}). Log in there "
+                "first, then run this again; nothing saved")
+            return None
+        if not key:
+            say("note: the guide has no logged_out_when element, so the login could not be checked")
+        data = d.read_page_login()
+        BrowserDriver.write_state(run_driver.state_path, data)
+        counts = run_driver.state_counts(data)
+        say(f"imported from Chrome to {run_driver.state_path} (0600): {counts['cookies']} cookies, "
+            f"{counts['origins']} origins; runs will replay {counts['allowed_cookies']} cookies and "
+            f"{counts['allowed_origins']} origins within allowed_domains")
+        if run_driver.allowed_domains and not (counts["allowed_cookies"] or counts["allowed_origins"]):
+            say("warning: nothing in this login is within allowed_domains, so runs will not be logged in")
+        return run_driver.state_path
+    finally:
+        if tab:
+            try:
+                d.run("tab", "close", tab)
+            except Abort:
+                pass
+        d.close()  # on an attached browser this only detaches; Chrome keeps running
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("guide", type=Path)
@@ -684,6 +747,12 @@ def main() -> None:
                     help="require client certificates signed by this CA (mutual TLS)")
     ap.add_argument("--login-browser", action="store_true",
                     help="browser guides: open a browser window to log in by hand, then save the login (0600)")
+    ap.add_argument("--import-login-from-chrome", action="store_true",
+                    help="browser guides: copy the site's login from your running Chrome (remote debugging on) "
+                         "and save it (0600)")
+    ap.add_argument("--chrome-cdp", metavar="PORT|URL",
+                    help="with --import-login-from-chrome: attach to this DevTools endpoint instead of finding "
+                         "Chrome automatically")
     ap.add_argument("--allow-remote", action="store_true",
                     help="allow plain-HTTP --serve on a non-loopback address (only behind a TLS proxy / SSH tunnel)")
     a = ap.parse_args()
@@ -702,6 +771,14 @@ def main() -> None:
         except Abort as e:
             sys.exit(f"{a.guide}: {e.detail}")
         sys.exit(0 if saved else 1)
+    if a.import_login_from_chrome:
+        try:
+            saved = import_login_from_chrome(load_guide(a.guide), a.chrome_cdp)
+        except Abort as e:
+            sys.exit(f"{a.guide}: {e.detail}")
+        sys.exit(0 if saved else 1)
+    if a.chrome_cdp:
+        ap.error("--chrome-cdp goes with --import-login-from-chrome")
     try:
         runner = Runner(load_guide(a.guide), None if a.no_audit else a.audit_dir)
     except Abort as e:

@@ -89,6 +89,7 @@ class BrowserDriver(Driver):
         self.replay_state = True      # False for the login session itself
         self._state_loaded: int | None = None  # mtime_ns of the state file replayed into this browser
         self._checked = False         # start check done for the current run
+        self.attach: list[str] = []   # e.g. ["--auto-connect"]: drive an existing Chrome (login import only)
 
     @property
     def headed(self) -> bool:
@@ -97,7 +98,7 @@ class BrowserDriver(Driver):
     # ---- agent-browser CLI ---------------------------------------------------
 
     def run(self, *args: str, timeout: float = 60, stdin: str | None = None) -> dict:
-        cmd = [AGENT_BROWSER, "--session", self.session, "--json", "--no-auto-dialog"]
+        cmd = [AGENT_BROWSER, "--session", self.session, "--json", "--no-auto-dialog", *self.attach]
         if self.allowed_domains:
             cmd += ["--allowed-domains", ",".join(self.allowed_domains)]
         if self._headed:
@@ -203,6 +204,31 @@ class BrowserDriver(Driver):
         os.chmod(tmp, 0o600)
         data = json.loads(tmp.read_text(encoding="utf-8"))
         os.replace(tmp, path)
+        return self.state_counts(data)
+
+    def read_page_login(self) -> dict:
+        """The current page's login, in `state save` format: the cookies the browser sends to this page (HttpOnly
+        ones included) and its origin's localStorage. Nothing from other sites is read."""
+        cookies = self.run("cookies", "get").get("cookies") or []
+        parts = urlsplit(self.run("get", "url").get("url") or "")
+        origin = f"{parts.scheme}://{parts.netloc}"
+        raw = self.run("eval", "JSON.stringify(Object.entries(localStorage))").get("result")
+        items = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        storage = [{"name": str(k), "value": str(v)} for k, v in items]
+        return {"cookies": cookies, "origins": [{"origin": origin, "localStorage": storage}] if storage else []}
+
+    @staticmethod
+    def write_state(path: Path, data: dict) -> None:
+        """Write a login file the way save_state does: 0600, directory 0700, atomic replace."""
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+
+    def state_counts(self, data: dict) -> dict:
         cookies, origins = data.get("cookies") or [], data.get("origins") or []
         return {"cookies": len(cookies), "origins": len(origins),
                 "allowed_cookies": sum(self._allowed("http://" + str(c.get("domain", "")).lstrip(".") + "/")

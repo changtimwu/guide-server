@@ -431,3 +431,99 @@ def test_login_browser_end_of_input_cancels(site, tmp_path):
         raise EOFError
     assert r.login_browser(g, headed=False, ask=eof, say=lambda m: None) is None
     assert not (tmp_path / "login.json").exists()
+
+
+# ---- --import-login-from-chrome: a throwaway Chrome stands in for the person's everyday browser ----------------
+
+@pytest.fixture()
+def own_chrome(tmp_path):
+    """A Chrome for Testing with remote debugging on a free port, as a person's running Chrome would be."""
+    import glob
+    import socket
+    import subprocess
+    import urllib.request
+    found = sorted(glob.glob(os.path.expanduser(
+        "~/.agent-browser/browsers/chrome-*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")))
+    if not found:
+        pytest.skip("no Chrome for Testing from `agent-browser install`")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen([found[-1], "--headless=new", f"--remote-debugging-port={port}",
+                             f"--user-data-dir={tmp_path / 'profile'}", "--no-first-run", "about:blank"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1)
+            break
+        except OSError:
+            time.sleep(0.1)
+    person = f"gs-person-{uuid.uuid4().hex[:6]}"  # the "person" using that Chrome
+
+    def use(*args):
+        d = BrowserDriver({"app": "x", "browser": {"start_url": "about:blank", "session": person}})
+        d.attach = ["--cdp", str(port)]
+        return d.run(*args)
+    yield port, proc, use
+    try:
+        use("close")
+    finally:
+        proc.terminate()
+        proc.wait(10)
+
+
+def _tabs(use) -> list[str]:
+    d = use("tab", "list")
+    return sorted(t.get("url") for t in d.get("tabs", d))
+
+
+def test_import_from_chrome_refuses_while_logged_out(site, tmp_path, own_chrome):
+    port, proc, use = own_chrome
+    g = web_guide(site, tmp_path / "login.json")
+    said = []
+    assert r.import_login_from_chrome(g, str(port), say=said.append) is None
+    assert not (tmp_path / "login.json").exists() and "not logged in" in said[-1]
+    assert proc.poll() is None and _tabs(use) == ["about:blank"]  # its tab is closed, Chrome keeps running
+
+
+def test_import_from_chrome_copies_only_the_sites_login(site, tmp_path, own_chrome):
+    port, proc, use = own_chrome
+    use("tab", "new", site)  # the person logs in to the site in their own Chrome
+    use("fill", "input[name=user]", "demo")
+    use("click", "form#login button")
+    use("cookies", "set", "sid", "s3cret", "--domain", "127.0.0.1", "--path", "/", "--http-only",
+        "--same-site", "Strict")
+    use("cookies", "set", "bank", "other-site", "--domain", "example.com", "--path", "/")
+    use("tab", "new", "about:blank")  # and keeps another tab open
+    before = _tabs(use)
+
+    g = web_guide(site, tmp_path / "saved" / "login.json")
+    said = []
+    path = r.import_login_from_chrome(g, str(port), say=said.append)
+    assert path == tmp_path / "saved" / "login.json" and "runs will replay 1 cookies and 1 origins" in said[-1]
+    assert oct(path.stat().st_mode & 0o777) == "0o600" and oct(path.parent.stat().st_mode & 0o777) == "0o700"
+    data = json.loads(path.read_text())
+    assert [(c["name"], c["httpOnly"], c.get("sameSite")) for c in data["cookies"]] == [("sid", True, "Strict")]
+    assert "other-site" not in path.read_text()  # another site's cookie is never read
+    assert [i["name"] for i in data["origins"][0]["localStorage"]] == ["mwt.loggedIn"]
+    assert proc.poll() is None and _tabs(use) == before  # the person's tabs are as they were
+    assert f"{g['browser']['session']}-import" not in BrowserDriver(g).run("session", "list")["sessions"]
+
+    run = r.Runner(g)  # a run, in its own isolated browser, is logged in
+    try:
+        res = run.run("buy", BUY, dry_run=True)
+        assert res.ok, res.error
+    finally:
+        run.driver.close()
+
+
+def test_import_from_chrome_explains_a_missing_chrome(site, tmp_path):
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]  # nothing listens here
+    g = web_guide(site, tmp_path / "login.json")
+    with pytest.raises(Abort) as e:
+        r.import_login_from_chrome(g, str(port), say=lambda m: None)
+    assert e.value.reason == "chrome_attach_failed" and "remote debugging" in e.value.detail
+    assert not (tmp_path / "login.json").exists()
