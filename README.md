@@ -10,6 +10,13 @@ The **Guide Server** lets a control system run fixed actions in a native desktop
 - The Guide Server then replays it deterministically for every request. Each step finds the element fresh, acts on
   it, and checks the result.
 
+**One server, two kinds of app:**
+
+| App | Driver | How it is reached |
+|---|---|---|
+| 🖥️ **Native desktop app** (AppKit, Qt, Electron, WebView …) | `desktop` | The OS accessibility tree, through agent-desktop |
+| 🌐 **Web app** | `browser` | Chrome, through agent-browser: either a separate headless browser the server starts, or **the Chrome already open on your desktop**, with its logins (see [Using your existing Chrome](#using-your-existing-chrome)) |
+
 ```
  ONE-TIME (LLM + agent-desktop/-browser)        RUNTIME (no LLM)
  ───────────────────────────────                ─────────────────────────────────────────────
@@ -325,6 +332,29 @@ uv run runner/rpa_runner.py guides/mockwebtrader.yaml --login-browser
 
 A browser run needs no unlocked screen and no visible window, and an order on the mock page takes about 0.5 s,
 compared with about 7 s through the desktop driver.
+
+### Using your existing Chrome
+
+Your everyday Chrome already holds your logins. agent-browser can attach to it (`--auto-connect` or
+`--cdp <port>`), once remote debugging is turned on at `chrome://inspect/#remote-debugging`. Tested here with
+Chrome 158 and agent-browser 0.45:
+
+- ✅ **Attach and work in its own tab.** `tab new <url>` opens a new tab next to yours and leaves your tabs alone.
+- ✅ **Reuse its login.** The cookies and localStorage of **just the guide's origin** were read from that tab and
+  written to a `0600` login file. A dry run in the Guide Server's own headless browser then succeeded with no
+  separate login. Other sites' logins are never read.
+- ⚠️ **`--allowed-domains` is refused with `--auto-connect`** ("WebRTC containment cannot be installed before
+  existing page scripts run"). A run inside your own Chrome can't be limited to the guide's hosts by agent-browser;
+  only the runner's own `navigate` check applies.
+- ⚠️ **The browser is shared.** Your clicks, other tabs and extensions can get in a run's way, and a native dialog
+  in the run's tab blocks it until answered.
+
+**Status:** these were tested with agent-browser directly. The Guide Server doesn't do either yet:
+
+- **Importing the login** from your Chrome would replace `--login-browser`, while runs stay in the isolated
+  browser. This is the recommended way.
+- **Running inside your Chrome** would be a guide setting such as `browser.attach: auto`. It makes sense only for
+  sessions that can't be copied, such as logins kept in sessionStorage or tied to the device.
 
 ### Runbook: web logins
 
