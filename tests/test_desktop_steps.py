@@ -272,6 +272,17 @@ def test_delete_record(runner):
     assert [x["id"] for x in runner.driver.records["1000892"]] == ["NR0005"]
 
 
+def test_a_real_run_takes_a_confirm_screenshot_just_before_the_commit(runner, tmp_path):
+    shots = []
+    runner.driver.screenshot = lambda path: shots.append((path.name, runner.driver.box)) or True
+    runner.audit_dir = tmp_path
+    res = runner.run("delete_record", {"chart_no": "1000892", "record_id": "NR0004"})
+    assert res.ok and res.committed, res.error
+    assert len(shots) == 1 and shots[0][0].endswith("-delete_record-confirm.png")
+    assert shots[0][1] == "NR0004"  # taken while the box asking about NR0004 was open
+    assert res.audit == [str(tmp_path / shots[0][0])]
+
+
 def test_delete_dry_run_answers_no(runner):
     res = runner.run("delete_record", {"chart_no": "1000892", "record_id": "NR0004"}, dry_run=True)
     assert res.ok and not res.committed and runner.driver.box is None
