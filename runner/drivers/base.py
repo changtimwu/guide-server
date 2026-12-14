@@ -67,8 +67,9 @@ class Driver(ABC):
         """All text shown by the currently open dialog(s), for verify_dialog_shows."""
 
     @abstractmethod
-    def screenshot(self, path: Path) -> bool:
-        """Save a screenshot of the app; False if that wasn't possible."""
+    def screenshot(self, path: Path) -> bool | list[Path]:
+        """Save a screenshot of the app; False if that wasn't possible. May instead return the files written, when
+        one picture isn't enough (the desktop driver adds an open modal dialog that is a window of its own)."""
 
     def value_of(self, m: Match) -> str | None:
         """Current value (or text) of a found element, for verify / read."""

@@ -426,6 +426,39 @@ NOT_SUPPORTED = {"ok": False, "error": {"code": "ACTION_NOT_SUPPORTED", "message
                                         "disposition": {"delivery": "not_delivered", "retry": "safe"}}}
 
 
+def test_a_screenshot_adds_an_open_modal_dialog_window(tmp_path):
+    def answer(args):
+        if args[0] == "list-windows":
+            return ok([{"id": "w-app", "pid": 7, "title": "護理資訊系統 (模擬)"},
+                       {"id": "w-box", "pid": 7, "title": "確認刪除"},
+                       {"id": "w-console", "pid": 7, "title": "Windows PowerShell 5.1"}])
+        if args[:2] == ["find", "--window-id"] and "--state" in args:
+            return ok({"matches": [{"name": "確認刪除", "role": "window", "states": ["modal"]}]})
+        if args[0] == "find":
+            return ok({"matches": [{"path": []}] if args[2] == "w-app" else []})
+        return ok({})
+    d, calls = desktop({"window": {"native_id": "NursingMainWindow"}}, answer)
+    d.window_id()
+    shot = tmp_path / "x-delete_record-confirm.png"
+    assert d.screenshot(shot) == [shot, tmp_path / "x-delete_record-confirm-dialog.png"]
+    assert ["screenshot", "--window-id", "w-app", str(shot)] in calls.calls
+    assert ["screenshot", "--window-id", "w-box", str(tmp_path / "x-delete_record-confirm-dialog.png")] in calls.calls
+
+
+def test_a_screenshot_without_a_dialog_is_one_file(tmp_path):
+    def answer(args):
+        if args[0] == "list-windows":
+            return ok([{"id": "w-app", "pid": 7, "title": "護理資訊系統 (模擬)"}])
+        if "--state" in args:
+            return ok({"matches": []})
+        if args[0] == "find":
+            return ok({"matches": [{"path": []}]})
+        return ok({})
+    d, calls = desktop({"window": {"native_id": "NursingMainWindow"}}, answer)
+    d.window_id()
+    assert d.screenshot(tmp_path / "a.png") == [tmp_path / "a.png"]
+
+
 def test_a_list_without_select_selects_its_item_by_clicking_it():
     d, calls = desktop({}, lambda a: NOT_SUPPORTED if a[0] == "select" else ok({}))
     item = Match(ref="@s:e14", name="1000457", raw={"role": "option"})

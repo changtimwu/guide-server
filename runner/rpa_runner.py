@@ -140,8 +140,9 @@ class Runner:
             return
         self.audit_dir.mkdir(parents=True, exist_ok=True)
         path = self.audit_dir / f"{datetime.now():%Y%m%d-%H%M%S}-{result.action}-{label}.png"
-        if self.driver.screenshot(path):
-            result.audit.append(str(path))
+        got = self.driver.screenshot(path)  # True, or the files written (a desktop dialog may add its own)
+        if got:
+            result.audit += [str(p) for p in got] if isinstance(got, list) else [str(path)]
 
     # ---- guard rails --------------------------------------------------------
 

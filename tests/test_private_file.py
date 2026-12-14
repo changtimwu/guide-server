@@ -35,6 +35,25 @@ def test_anyone_else_who_can_read_is_reported(sid, name):
         name if name.startswith("S-") else f"{name} ({sid})"]
 
 
+# what Python 3.13+ os.mkdir(d, 0o700) writes on Windows, and a file in d inherits (seen on the test PC in W3)
+MKDIR_700 = [(ALLOW, 0x10, FULL, "S-1-5-18"), (ALLOW, 0x10, FULL, "S-1-5-32-544"), (ALLOW, 0x10, FULL, "S-1-3-4")]
+
+
+def test_owner_rights_is_trusted_when_the_owner_is():
+    assert readers_besides_owner(MKDIR_700, ME, owner_sid=ME) == []
+    assert readers_besides_owner(MKDIR_700, ME, owner_sid="S-1-5-32-544") == []
+
+
+def test_a_file_owned_by_someone_else_is_refused():
+    other = "S-1-5-21-1-2-3-1002"
+    assert readers_besides_owner(MKDIR_700, ME, owner_sid=other) == [f"its owner {other}", "S-1-3-4"]
+    assert readers_besides_owner(PROFILE, ME, owner_sid=other) == [f"its owner {other}"]
+
+
+def test_owner_rights_without_a_known_owner_is_not_trusted():
+    assert readers_besides_owner(MKDIR_700, ME) == ["S-1-3-4"]
+
+
 def test_generic_read_counts_as_read():
     assert readers_besides_owner([(ALLOW, 0, 0x80000000, "S-1-1-0")], ME) == ["Everyone (S-1-1-0)"]
 
@@ -61,8 +80,18 @@ def test_posix_mode_bits(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="reads a real DACL")
-def test_windows_a_new_file_in_the_temp_dir_under_the_profile(tmp_path):
+def test_windows_a_new_file_in_a_private_dir(tmp_path):
     f = tmp_path / "token"
     f.write_text("x")
-    # tmp_path is under %LOCALAPPDATA%\Temp, which inherits the profile's private ACL
+    # pytest makes tmp_path with os.mkdir(..., 0o700): SYSTEM, Administrators and OWNER RIGHTS, owned by us
     assert exposure(f) is None, exposure(f)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="reads a real DACL")
+def test_windows_the_server_accepts_the_token_file_it_created(tmp_path, monkeypatch):
+    import rpa_runner as r
+    monkeypatch.delenv("GUIDE_SERVER_TOKEN", raising=False)
+    token_file = tmp_path / "sub" / "token"
+    first, _ = r.load_or_create_token(token_file)
+    again, _ = r.load_or_create_token(token_file)  # used to exit: "readable by S-1-3-4"
+    assert first == again
