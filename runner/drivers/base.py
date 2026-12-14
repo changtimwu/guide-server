@@ -84,6 +84,25 @@ class Driver(ABC):
     def select(self, m: Match, value: str, by: str = "label") -> None:
         raise Abort("guide_error", f"the '{self.kind}' driver has no select step")
 
+    def expand(self, m: Match) -> None:
+        """Open a dropdown (or tree item) so its items can be found."""
+        raise Abort("guide_error", f"the '{self.kind}' driver can't open dropdowns")
+
+    def select_item(self, item: Match, owner: Match, dropdown: bool) -> str:
+        """Select `item` through the list or dropdown `owner` that contains it (a dropdown is left closed).
+        Returns the item's label; the runner reads the selection back."""
+        raise Abort("guide_error", f"the '{self.kind}' driver can't select items")
+
+    def is_selected(self, m: Match) -> bool | None:
+        raise Abort("guide_error", f"the '{self.kind}' driver can't read a selection")
+
+    def set_checked(self, m: Match, checked: bool) -> None:
+        """Tick or untick a checkbox; doing it twice is harmless."""
+        raise Abort("guide_error", f"the '{self.kind}' driver has no check step")
+
+    def is_checked(self, m: Match) -> bool | None:
+        raise Abort("guide_error", f"the '{self.kind}' driver can't read a checkbox")
+
     def press(self, key: str, m: Match | None = None) -> ClickResult:
         raise Abort("guide_error", f"the '{self.kind}' driver has no press step")
 

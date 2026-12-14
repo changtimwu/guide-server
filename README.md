@@ -467,14 +467,16 @@ actions:
 |---|---|---|
 | `precheck` | all | `exists` / `absent` |
 | `set_value` | all | Sets a field. Uses `type` instead when the guide is headed |
-| `verify` | all | `value_equals` / `value_contains` on an element |
+| `verify` | all | `value_equals` / `value_contains` / `value_matches` (a regex, searched) on an element |
 | `verify: {url_matches}` | browser | The page URL matches a regex, e.g. still on the expected site before the commit |
 | `click` | all | Clicks an element |
 | `wait` | all | `appears` / `gone`, with `timeout_ms` and `fail_if`; polls `find` every 300 ms |
 | `verify_dialog_shows` | all | Checks that the open dialog contains the given texts (sheet/alert, modal `<dialog>`, or native JS dialog) |
 | `read` | all | Returns an element's value |
 | `navigate` | browser | `start`, a URL, or a path relative to `start_url`. It is refused (`navigation_blocked`) if the URL is outside `allowed_domains` |
-| `select` | browser | `{target, value, by: label\|value}` picks a dropdown option |
+| `select` | all | `{target, value, by: label\|value}` picks an option of a list or dropdown by its text |
+| `select` (item) | desktop | `{target: <item>, open?: <dropdown>}` selects an element found by its own lookup, e.g. a list item whose id is a chart number, through the list it is `within` or the dropdown to `open` first. The selection is read back |
+| `check` | desktop | `{target, checked: yes\|no}` ticks or unticks a checkbox (twice is harmless) and reads it back |
 | `press` | browser | `{key, target?}` presses a key such as `Enter` or `Control+a`, focusing `target` first |
 | `dialog` | browser | `accept` or `dismiss` answers a native JS `alert()` / `confirm()` |
 
@@ -496,6 +498,7 @@ Top-level keys:
 | `app` | all | App name. The desktop driver finds the app by it; elsewhere it is a label |
 | `driver` | all | `desktop` (default) or `browser` |
 | `requires` | desktop | `headed: true` switches to physical input |
+| `window` | desktop | Which of the app's windows to drive, chosen at the start of each run: `{native_id, title, contains}`, any of them. Zero or several matching windows abort the run. Lookups with a `surface` stay app-wide |
 | `browser` | browser | Session settings, below |
 | `logged_out_when` | all | An element that shows only when logged out. An abort before the commit step while it shows becomes `auth_expired` |
 | `elements` | all | Named lookups, used by name in steps |
@@ -514,6 +517,10 @@ Top-level keys:
 Parameters (`params:` entries): `name`, and any of `pattern` (full-match regex), `type: int|number`, `min`, `max`,
 `allowed` (a list). Every parameter is required. Limits: `{name, max_product: ["{a}", "{b}"], max}`.
 
+**Placeholders** `{name}` are filled in from the action's parameters, in steps and in element lookups, e.g.
+`patient_item: { native_id: "{chart_no}", within: patient_list }`. A name starts with a letter, so regex counts
+such as `{4}` in `NR[0-9]{4}` are left alone.
+
 Lookup keys per driver:
 
 | Key | desktop | browser | Meaning |
@@ -524,7 +531,7 @@ Lookup keys per driver:
 | `label` | | ✅ | Same as `name` |
 | `text`, `value` | ✅ | ✅ | Filter on the element's text or value. In the browser, an element with only `text` is a presence check |
 | `states` | ✅ | | e.g. `[enabled]` |
-| `window_id` | ✅ | | One window of the app |
+| `window_id` | ✅ | | One window of the app, by its `list-windows` id (prefer the top-level `window:`) |
 | `surface` | `window` (default), `sheet`, `alert`, `menu`, `popover`, … | `page` (default), `dialog`, `js_dialog` | Where to look |
 | `within` | ✅ | ✅ (the outer element must use `css`, `testid` or `placeholder`) | Only inside another named element |
 | `pick` | ✅ | ✅ | `first` or `last`, when duplicates are expected |
@@ -534,7 +541,7 @@ problem at once:
 - unknown keys or steps;
 - a step or locator key the driver can't do;
 - an element that doesn't exist;
-- a `{placeholder}` that isn't one of the action's parameters;
+- a `{placeholder}` that isn't one of the action's parameters, in a step or in an element the action uses;
 - more than one `commit: true` per action;
 - a bad regex or key name;
 - a `start_url` or `navigate` URL outside `allowed_domains`;
@@ -586,8 +593,23 @@ fake trading app driver, `tests/test_runner_core.py` (14 tests):
 - commit-click errors, before and after the click, and one the driver knows was never sent;
 - guide load errors: unknown driver, unsupported locator key, bad `within`.
 
-**Guide checker, no GUI:** `tests/test_guide_schema.py` (36 tests). Both shipped guides are valid, every kind
-of problem is caught, and all problems are reported together.
+**Guide checker, no GUI:** `tests/test_guide_schema.py` (53 tests). The shipped guides and the nursing draft
+are valid, every kind of problem is caught, and all problems are reported together.
+
+**Desktop steps, no GUI:** `tests/test_desktop_steps.py` (28 tests), for
+[#2](https://github.com/changtimwu/guide-server/issues/2):
+- The draft `guides/drafts/nursingmock.yaml` runs against `FakeNursing`, an in-memory model of the WPF
+  nursing-record mock (its AutomationIds and behaviour from its spec; the real app is Windows-only):
+  - add a record with every field, also for the patient already selected (New clears the editor first);
+  - a dry run saves nothing; bad parameters touch nothing;
+  - a dropdown that shows something else, or a checkbox that didn't change, stops the run before Save;
+  - a failed save counts as after the commit; an unknown patient is `element_missing`;
+  - delete; a dry run answers No; a record of another patient has no row; a confirmation naming another record is
+    answered No;
+  - read a patient's records.
+- The desktop driver's exact agent-desktop commands: the window is chosen once per run by id, title or a
+  contained element; lookups with a surface stay app-wide; no or several matching windows abort with
+  `dispatched: false`; `select`, `collapse`, `expand`, `check` / `uncheck` and `is --property`.
 
 **Browser driver:** `tests/test_browser_driver.py` (39 tests) runs `mock-web/` in real headless Chrome through
 agent-browser. It is skipped if agent-browser is not installed.
@@ -648,7 +670,7 @@ the MockTrader table below, automated for the web app:
 | mTLS | No client certificate → refused; with one → order placed |
 | Shutdown | SIGTERM closes the server's browser session; the token isn't in the log |
 
-All 102 tests pass, in about 75 s per run.
+All 147 tests pass, in about 80 s per run.
 
 **MockTrader:** run on macOS 26 with agent-desktop 1.4.0. All runs were headless. The whole table below was
 rerun after the driver refactor, with the same results.
@@ -826,6 +848,7 @@ and uploads.
 | `tests/test_guide_server_web.py`, `tests/fault_serve.py` | Guide Server end-to-end tests with the browser guide, and the launcher that injects commit-step faults |
 | `runner/guide_schema.py`, `tests/test_guide_schema.py` | The load-time guide check, and its tests |
 | `tests/test_runner_core.py` | Runner core tests with a fake driver (no GUI) |
+| `guides/drafts/nursingmock.yaml`, `tests/test_desktop_steps.py` | Draft guide for the Windows WPF nursing-record mock ([#2](https://github.com/changtimwu/guide-server/issues/2)), and the tests that run it against an in-memory model of that app |
 | `guides/mocktrader.yaml` | Guide for MockTrader: `buy` and `read_orders` |
 | `mock-app/MockTrader.swift`, `mock-app/build.sh` | Mock AppKit order-entry app: symbol/qty/price, 買進, a 確認送出/取消 confirmation sheet, result label, history, and a 模擬休市 checkbox |
 | `scripts/make-dev-certs.sh` | Makes a private CA, a Guide Server certificate and a client certificate for TLS / mTLS |

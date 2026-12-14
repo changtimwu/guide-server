@@ -1,0 +1,395 @@
+"""W1 of #2: item selection, checkboxes, regex checks, placeholders in elements and window choice, no GUI.
+
+- The draft nursing guide runs end to end against FakeNursing, an in-memory model of the WPF nursing-record mock
+  (its AutomationIds and behaviour as its spec describes them; the real app is Windows-only).
+- DesktopDriver's new commands are checked against a scripted agent-desktop (the exact argv it would run).
+
+  uv run --with pyyaml --with pytest pytest tests/
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "runner"))
+
+import drivers  # noqa: E402
+import rpa_runner as r  # noqa: E402
+from drivers import Abort, ClickResult, DesktopDriver, Driver, Match  # noqa: E402
+
+GUIDE = r.load_guide(ROOT / "guides" / "drafts" / "nursingmock.yaml")
+SHIFTS = {"D": "白班", "E": "小夜班", "N": "大夜班"}
+CATS = {"general": "一般護理", "vitals": "生命徵象", "meds": "給藥", "education": "衛教", "wound": "傷口照護"}
+
+
+class FakeNursing(Driver):
+    """The nursing mock's main window: patient list, record grid, editor, New / Save / Delete, a Yes/No box."""
+    kind = "desktop"  # it stands in for the desktop driver, so desktop-only steps are allowed
+    locator_keys = DesktopDriver.locator_keys
+
+    def __init__(self, guide: dict):
+        super().__init__(guide)
+        self.patients = {"1000231": "05A-01  林美玲", "1000457": "05A-02  張志明", "1000892": "05A-03  黃淑芬"}
+        self.records: dict[str, list[dict]] = {
+            "1000231": [{"id": "NR0001"}, {"id": "NR0002"}], "1000457": [{"id": "NR0003"}],
+            "1000892": [{"id": "NR0004"}, {"id": "NR0005"}]}
+        self.next_id = 6
+        self.patient = "1000231"        # the first patient is selected at start
+        self.row: str | None = None
+        self.editor = self._blank()
+        self.expanded: set[str] = set()
+        self.saving = 0                 # lookups left until a save completes (btnSave disabled meanwhile)
+        self.box: str | None = None     # record id the delete confirmation asks about
+        self.status = "就緒"
+        self.clicks: list[str] = []
+        self.inject: set[str] = set()   # "db_error", "wrong_combo", "no_check", "box_names_other"
+
+    @staticmethod
+    def _blank() -> dict:
+        return {"id": "", "time": "2026/12/11 08:00", "shift": "", "cat": "", "handoff": False, "note": ""}
+
+    def _tick(self) -> None:
+        if self.saving:
+            self.saving -= 1
+            if not self.saving:
+                self._finish_save()
+
+    def _finish_save(self) -> None:
+        if "db_error" in self.inject:
+            self.status = "儲存失敗：資料庫錯誤"
+            return
+        e = self.editor
+        if not e["id"]:
+            e["id"] = f"NR{self.next_id:04d}"
+            self.next_id += 1
+            self.records[self.patient].append({"id": e["id"]})
+        rec = next(x for x in self.records[self.patient] if x["id"] == e["id"])
+        rec.update({k: e[k] for k in ("time", "shift", "cat", "handoff", "note")})
+        self.row, self.status = e["id"], f"新增成功：{e['id']}"
+
+    def _elements(self) -> list[dict]:
+        e = self.editor
+        els = [
+            {"ref": "loginUser", "native_id": "loginUser", "value": "N0123 王小明 護理師"},
+            {"ref": "patientList", "native_id": "patientList", "role": "list"},
+            {"ref": "ptChartNo", "native_id": "ptChartNo", "value": f"病歷號：{self.patient}"},
+            {"ref": "recordGrid", "native_id": "recordGrid", "role": "datagrid",
+             "value": "\n".join(x["id"] for x in self.records[self.patient])},
+            {"ref": "editId", "native_id": "editId", "value": e["id"]},
+            {"ref": "recordTime", "native_id": "recordTime", "value": e["time"]},
+            {"ref": "shiftCombo", "native_id": "shiftCombo", "value": e["shift"]},
+            {"ref": "categoryCombo", "native_id": "categoryCombo", "value": e["cat"]},
+            {"ref": "handoffCheck", "native_id": "handoffCheck"},
+            {"ref": "noteText", "native_id": "noteText", "value": e["note"]},
+            {"ref": "btnNew", "native_id": "btnNew"},
+            {"ref": "btnSave", "native_id": "btnSave", "states": [] if self.saving else ["enabled"]},
+            {"ref": "btnDelete", "native_id": "btnDelete"},
+            {"ref": "statusText", "native_id": "statusText", "value": self.status, "text": self.status},
+        ]
+        els += [{"ref": f"pt:{c}", "native_id": c, "name": n, "in": "patientList"} for c, n in self.patients.items()]
+        els += [{"ref": f"row:{x['id']}", "native_id": x["id"], "name": x["id"], "in": "recordGrid"}
+                for x in self.records[self.patient]]
+        if "shiftCombo" in self.expanded:  # WPF creates the items only while the drop-down is open
+            els += [{"ref": f"item:shift_{k}", "native_id": f"shift_{k}", "name": v} for k, v in SHIFTS.items()]
+        if "categoryCombo" in self.expanded:
+            els += [{"ref": f"item:cat_{k}", "native_id": f"cat_{k}", "name": v} for k, v in CATS.items()]
+        if self.box:
+            asked = "NR9999" if "box_names_other" in self.inject else self.box
+            els += [{"ref": "box:text", "native_id": "65535", "surface": "alert",
+                     "value": f"確定要刪除紀錄 {asked} 嗎？此動作無法復原。"},
+                    {"ref": "box:yes", "native_id": "6", "surface": "alert", "name": "是"},
+                    {"ref": "box:no", "native_id": "7", "surface": "alert", "name": "否"}]
+        return els
+
+    def find(self, loc: dict, within: Match | None = None) -> list[Match]:
+        self._tick()
+        out = []
+        for el in self._elements():
+            if el.get("surface") != loc.get("surface"):
+                continue
+            if any(k in loc and el.get(k) != loc[k] for k in ("native_id", "role", "name")):
+                continue
+            if "text" in loc and loc["text"] not in (el.get("text") or ""):
+                continue
+            if any(st not in el.get("states", ["enabled"]) for st in loc.get("states", [])):
+                continue
+            if within and el.get("in") != within.ref:
+                continue
+            out.append(Match(ref=el["ref"], name=el.get("name"), value=el.get("value")))
+        return out
+
+    def click(self, m: Match) -> ClickResult:
+        self.clicks.append(m.ref)
+        if m.ref == "btnNew":
+            self.row, self.editor = None, self._blank()
+        elif m.ref == "btnSave":
+            e = self.editor
+            if not (e["shift"] and e["cat"] and e["note"].strip()):
+                self.status = "儲存失敗：欄位不完整"
+            else:
+                self.saving, self.status = 2, "儲存中…"
+        elif m.ref == "btnDelete" and self.row:
+            self.box = self.row
+        elif m.ref == "box:yes":
+            self.records[self.patient] = [x for x in self.records[self.patient] if x["id"] != self.box]
+            self.box, self.row, self.editor = None, None, self._blank()
+        elif m.ref == "box:no":
+            self.box = None
+        return ClickResult(verified=True, detail="fake")
+
+    def set_value(self, m: Match, value: str) -> None:
+        self.editor[{"recordTime": "time", "noteText": "note"}[m.ref]] = value
+
+    def expand(self, m: Match) -> None:
+        self.expanded.add(m.ref)
+
+    def select_item(self, item: Match, owner: Match, dropdown: bool) -> str:
+        if owner.ref == "patientList":
+            chart = item.ref.split(":", 1)[1]
+            if chart != self.patient:  # selecting the selected patient again does nothing
+                self.patient, self.row, self.editor = chart, None, self._blank()
+        elif owner.ref == "recordGrid":
+            self.row = item.ref.split(":", 1)[1]
+            self.editor = {**self._blank(), "id": self.row}
+        else:
+            key = {"shiftCombo": "shift", "categoryCombo": "cat"}[owner.ref]
+            label = item.name
+            if "wrong_combo" in self.inject:
+                label = "給藥"
+            self.editor[key] = label
+            self.expanded.discard(owner.ref)
+        return item.name
+
+    def is_selected(self, m: Match) -> bool | None:
+        return m.ref in (f"pt:{self.patient}", f"row:{self.row}")
+
+    def set_checked(self, m: Match, checked: bool) -> None:
+        if "no_check" not in self.inject:
+            self.editor["handoff"] = checked
+
+    def is_checked(self, m: Match) -> bool | None:
+        return self.editor["handoff"]
+
+    def dialog_text(self, surfaces: list[str] | None) -> str:
+        return "\n".join(el.get("value") or el.get("name") or "" for el in self._elements() if el.get("surface"))
+
+    def screenshot(self, path: Path) -> bool:
+        return False
+
+
+@pytest.fixture
+def runner(monkeypatch):
+    monkeypatch.setitem(drivers.DRIVERS, "fake", FakeNursing)
+    monkeypatch.setattr(r, "POLL_S", 0.01)
+    return r.Runner({**GUIDE, "driver": "fake"})
+
+
+ADD = {"chart_no": "1000457", "time": "2026/12/11 09:30", "shift": "E", "category": "vitals", "handoff": "yes",
+       "note": "T:36.8 P:80，生命徵象穩定。"}
+
+
+def test_add_record_creates_one_with_every_field(runner):
+    res = runner.run("add_record", ADD)
+    assert res.ok and res.committed, res.error
+    d = runner.driver
+    assert d.records["1000457"][-1] == {"id": "NR0006", "time": "2026/12/11 09:30", "shift": "小夜班",
+                                        "cat": "生命徵象", "handoff": True, "note": ADD["note"]}
+    assert "edit_id='NR0006'" in res.steps[-1]["detail"]
+    assert any("selected '小夜班'" == s.get("detail") for s in res.steps)
+
+
+def test_add_record_for_the_patient_already_selected(runner):
+    runner.driver.patient = "1000457"
+    runner.driver.row, runner.driver.editor["id"] = "NR0003", "NR0003"  # a record is open in the editor
+    res = runner.run("add_record", {**ADD, "handoff": "no"})
+    assert res.ok and [x["id"] for x in runner.driver.records["1000457"]] == ["NR0003", "NR0006"]
+    assert "btnNew" in runner.driver.clicks  # New cleared the editor, so NR0003 wasn't overwritten
+
+
+def test_add_record_dry_run_saves_nothing(runner):
+    res = runner.run("add_record", ADD, dry_run=True)
+    assert res.ok and not res.committed and "btnSave" not in runner.driver.clicks
+    assert [x["id"] for x in runner.driver.records["1000457"]] == ["NR0003"]
+
+
+@pytest.mark.parametrize("params,reason", [
+    ({**ADD, "shift": "X"}, "limit"),
+    ({**ADD, "category": "暫存"}, "limit"),
+    ({**ADD, "chart_no": "12345"}, "bad_params"),
+    ({**ADD, "time": "2026-12-11 09:30"}, "bad_params"),
+    ({**ADD, "note": "   "}, "bad_params"),
+    ({**ADD, "handoff": "maybe"}, "limit"),
+])
+def test_bad_params_touch_nothing(runner, params, reason):
+    res = runner.run("add_record", params)
+    assert not res.ok and res.error["reason"] == reason and not runner.driver.clicks
+
+
+def test_a_dropdown_that_shows_something_else_stops_before_save(runner):
+    runner.driver.inject.add("wrong_combo")
+    res = runner.run("add_record", ADD)
+    assert res.error["reason"] == "verify_failed" and "shows '給藥' after selecting '小夜班'" in res.error["detail"]
+    assert not res.commit_attempted and "btnSave" not in runner.driver.clicks
+
+
+def test_a_checkbox_that_doesnt_change_stops_before_save(runner):
+    runner.driver.inject.add("no_check")
+    res = runner.run("add_record", ADD)
+    assert res.error["reason"] == "verify_failed" and "unchecked after setting it checked" in res.error["detail"]
+    assert "btnSave" not in runner.driver.clicks
+
+
+def test_a_failed_save_is_after_commit(runner):
+    runner.driver.inject.add("db_error")
+    res = runner.run("add_record", ADD)
+    assert not res.ok and res.error["after_commit"]
+    assert res.error["reason"] in ("unexpected_state", "verify_failed")
+
+
+def test_unknown_patient_is_missing_and_nothing_is_clicked(runner):
+    res = runner.run("add_record", {**ADD, "chart_no": "9999999"})
+    assert res.error["reason"] == "element_missing" and not runner.driver.clicks
+
+
+def test_delete_record(runner):
+    res = runner.run("delete_record", {"chart_no": "1000892", "record_id": "NR0004"})
+    assert res.ok and res.committed, res.error
+    assert [x["id"] for x in runner.driver.records["1000892"]] == ["NR0005"]
+
+
+def test_delete_dry_run_answers_no(runner):
+    res = runner.run("delete_record", {"chart_no": "1000892", "record_id": "NR0004"}, dry_run=True)
+    assert res.ok and not res.committed and runner.driver.box is None
+    assert runner.driver.clicks[-1] == "box:no" and len(runner.driver.records["1000892"]) == 2
+
+
+def test_delete_a_record_of_another_patient_finds_no_row(runner):
+    res = runner.run("delete_record", {"chart_no": "1000457", "record_id": "NR0004"})
+    assert res.error["reason"] == "element_missing" and "btnDelete" not in runner.driver.clicks
+    assert len(runner.driver.records["1000892"]) == 2
+
+
+def test_delete_box_naming_another_record_is_answered_no(runner):
+    runner.driver.inject.add("box_names_other")
+    res = runner.run("delete_record", {"chart_no": "1000892", "record_id": "NR0004"})
+    assert res.error["reason"] == "verify_failed" and not res.commit_attempted
+    assert runner.driver.clicks[-1] == "box:no" and len(runner.driver.records["1000892"]) == 2
+
+
+def test_read_records(runner):
+    res = runner.run("read_records", {"chart_no": "1000892"})
+    assert res.ok and "NR0004\\nNR0005" in res.steps[-1]["detail"]
+
+
+# ---- DesktopDriver: the agent-desktop commands it runs -------------------------------------------------------
+
+class Scripted:
+    """Stands in for agent-desktop: records each argv and answers from a function."""
+
+    def __init__(self, answer):
+        self.calls: list[list[str]] = []
+        self.answer = answer
+
+    def __call__(self, *args, stdin=None, headed=None, timeout=60):
+        self.calls.append(list(args))
+        return self.answer(list(args))
+
+
+def ok(data):
+    return {"ok": True, "data": data}
+
+
+def desktop(guide_extra: dict, answer) -> tuple[DesktopDriver, Scripted]:
+    d = DesktopDriver({"app": "powershell", **guide_extra})
+    d.run = Scripted(answer)  # type: ignore[method-assign]
+    return d, d.run
+
+
+WINDOWS = [{"id": "w-console", "title": "Windows PowerShell"}, {"id": "w-app", "title": "護理資訊系統 (模擬)"}]
+
+
+def window_answer(args):
+    if args[0] == "list-windows":
+        return ok(WINDOWS)
+    if args[:2] == ["find", "--window-id"]:
+        wid, nid = args[2], args[args.index("--native-id") + 1]
+        if wid == "w-app" and nid == "NursingMainWindow":
+            return ok({"matches": [{"path": [], "ref_id": None, "role": "window"}]})
+        if wid == "w-app" and nid in ("recordGrid", "btnSave"):
+            return ok({"matches": [{"path": ["window"], "ref_id": "@s:e1", "name": nid}]})
+        return ok({"matches": []})
+    raise AssertionError(args)
+
+
+@pytest.mark.parametrize("spec", [{"native_id": "NursingMainWindow"}, {"contains": "recordGrid"},
+                                  {"title": "護理資訊系統 (模擬)"}])
+def test_window_is_chosen_once_per_run_and_scopes_lookups(spec):
+    d, calls = desktop({"window": spec}, window_answer)
+    d.begin_run()
+    assert [m.ref for m in d.find({"native_id": "btnSave"})] == ["@s:e1"]
+    d.find({"native_id": "btnSave"})
+    assert sum(c[0] == "list-windows" for c in calls.calls) == 1
+    assert calls.calls[-1][:3] == ["find", "--window-id", "w-app"]
+    d.begin_run()
+    d.find({"native_id": "btnSave"})
+    assert sum(c[0] == "list-windows" for c in calls.calls) == 2  # a new run chooses again
+
+
+def test_window_lookups_with_a_surface_stay_app_wide():
+    d, calls = desktop({"window": {"native_id": "NursingMainWindow"}},
+                       lambda a: ok({"matches": []}) if a[0] == "find" else window_answer(a))
+    d.find({"surface": "alert", "native_id": "6"})
+    assert calls.calls == [["find", "--app", "powershell", "--native-id", "6", "--surface", "alert"]]
+
+
+@pytest.mark.parametrize("spec,reason", [({"native_id": "Nope"}, "window_missing"),
+                                         ({"title": "Nope"}, "window_missing")])
+def test_no_matching_window_aborts_before_anything_is_done(spec, reason):
+    d, _ = desktop({"window": spec}, window_answer)
+    with pytest.raises(Abort) as e:
+        d.find({"native_id": "btnSave"})
+    assert e.value.reason == reason and e.value.data == {"dispatched": False}
+
+
+def test_two_matching_windows_are_ambiguous():
+    def answer(args):
+        if args[0] == "list-windows":
+            return ok([{"id": "w-1", "title": "x"}, {"id": "w-2", "title": "x"}])
+        return ok({"matches": [{"path": ["window"], "ref_id": "@s:e1"}]})
+    d, _ = desktop({"window": {"contains": "recordGrid"}}, answer)
+    with pytest.raises(Abort) as e:
+        d.find({"native_id": "btnSave"})
+    assert e.value.reason == "window_ambiguous"
+
+
+def test_select_item_check_and_read_back_commands():
+    def answer(args):
+        if args[0] == "is":
+            return ok({"applicable": True, "property": args[3], "result": True})
+        return ok({})
+    d, calls = desktop({}, answer)
+    assert d.select_item(Match(ref="@s:e7", name="小夜班"), Match(ref="@s:e3"), dropdown=True) == "小夜班"
+    d.expand(Match(ref="@s:e3"))
+    d.set_checked(Match(ref="@s:e9"), True)
+    d.set_checked(Match(ref="@s:e9"), False)
+    assert d.is_checked(Match(ref="@s:e9")) is True and d.is_selected(Match(ref="@s:e7")) is True
+    assert calls.calls == [["select", "@s:e3", "小夜班"], ["collapse", "@s:e3"], ["expand", "@s:e3"],
+                           ["check", "@s:e9"], ["uncheck", "@s:e9"],
+                           ["is", "@s:e9", "--property", "checked"], ["is", "@s:e7", "--property", "selected"]]
+
+
+def test_select_item_without_a_name_is_not_sent():
+    d, calls = desktop({}, lambda a: ok({}))
+    with pytest.raises(Abort) as e:
+        d.select_item(Match(ref="@s:e7"), Match(ref="@s:e3"), dropdown=False)
+    assert e.value.data == {"dispatched": False} and not calls.calls
+
+
+def test_a_failed_select_is_an_action_failure():
+    d, _ = desktop({}, lambda a: {"ok": False, "error": {"code": "ACTION_FAILED", "message": "no such option"}})
+    with pytest.raises(Abort) as e:
+        d.select_item(Match(ref="@s:e7", name="x"), Match(ref="@s:e3"), dropdown=False)
+    assert e.value.reason == "action_failed"

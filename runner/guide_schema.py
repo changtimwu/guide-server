@@ -13,7 +13,8 @@ from urllib.parse import urljoin
 from drivers import Abort, Driver
 from drivers.browser import host_allowed
 
-TOP_KEYS = {"version", "app", "driver", "browser", "requires", "elements", "actions", "logged_out_when"}
+TOP_KEYS = {"version", "app", "driver", "browser", "window", "requires", "elements", "actions", "logged_out_when"}
+WINDOW_KEYS = {"native_id", "title", "contains"}   # desktop: which of the app's windows to drive
 BROWSER_KEYS = {"start_url", "allowed_domains", "session", "headed", "state"}
 ACTION_KEYS = {"params", "limits", "steps", "on_abort"}
 PARAM_KEYS = {"name", "pattern", "type", "min", "max", "allowed"}
@@ -22,12 +23,17 @@ PARAM_KEYS = {"name", "pattern", "type", "min", "max", "allowed"}
 STEPS: dict[str, set[str] | None] = {
     "precheck": None, "set_value": None, "verify": None, "click": None, "wait": None,
     "verify_dialog_shows": None, "read": None,
-    "navigate": {"browser"}, "select": {"browser"}, "press": {"browser"}, "dialog": {"browser"},
+    "select": None, "check": {"desktop"},
+    "navigate": {"browser"}, "press": {"browser"}, "dialog": {"browser"},
 }
 COMMIT_STEPS = {"click", "dialog", "press"}
 CLEANUP_STEPS: dict[str, set[str] | None] = {"click_if_present": None, "dismiss_dialog_if_present": {"browser"}}
 KEY_RE = re.compile(r"[A-Za-z0-9]+(\+[A-Za-z0-9]+)*")      # Enter, Tab, Control+a …
-PLACEHOLDER = re.compile(r"\{(\w+)\}")
+# {name} with a name that starts with a letter: regex counts such as {4} or {1,500} are left alone
+PLACEHOLDER = re.compile(r"\{([A-Za-z_]\w*)\}")
+CHECKED_VALUES = ("yes", "no", "true", "false")
+# step keys whose values name elements
+ELEMENT_KEYS = ("target", "exists", "absent", "appears", "gone", "fail_if", "open")
 
 
 def step_verb(raw: Any) -> tuple[str, Any]:
@@ -38,6 +44,26 @@ def step_verb(raw: Any) -> tuple[str, Any]:
     if len(items) != 1:
         raise ValueError(f"a step needs exactly one verb (plus optional commit), got {sorted(raw)}")
     return items[0]
+
+
+def checked_value(v: Any) -> bool:
+    """yes / true → True, no / false → False (a check step's `checked`)."""
+    s = str(v).strip().lower()
+    if s not in CHECKED_VALUES:
+        raise ValueError(f"checked must be one of {list(CHECKED_VALUES)}, got {v!r}")
+    return s in ("yes", "true")
+
+
+def elements_named(verb: str, arg: Any) -> list[str]:
+    """The element keys a step or cleanup step refers to."""
+    if verb in ("click", "click_if_present") and isinstance(arg, str):
+        return [arg]
+    out: list[str] = []
+    if isinstance(arg, dict):
+        for k in ELEMENT_KEYS:
+            v = arg.get(k)
+            out += [v] if isinstance(v, str) else [x for x in (v or []) if isinstance(x, str)]
+    return out
 
 
 def resolve_url(start_url: str, url: str | None) -> str:
@@ -68,6 +94,17 @@ def validate_guide(guide: Any, driver: Driver) -> None:
             errs.append("browser.state must be a file path")
     elif "browser" in guide:
         errs.append(f"'browser' block given but driver is '{driver.kind}'")
+    if "window" in guide:
+        w = guide["window"]
+        if driver.kind == "browser":
+            errs.append("'window' is for desktop guides (a browser guide has its own session)")
+        elif not isinstance(w, dict) or not w:
+            errs.append(f"window must be a mapping with any of {sorted(WINDOW_KEYS)}")
+        else:
+            if unknown := set(w) - WINDOW_KEYS:
+                errs.append(f"window: unknown keys {sorted(unknown)} (known: {sorted(WINDOW_KEYS)})")
+            if any(not isinstance(v, str) or not v or PLACEHOLDER.search(v) for v in w.values()):
+                errs.append("window: values must be non-empty strings without placeholders")
 
     elements: dict = guide.get("elements") or {}
     for key, loc in elements.items():
@@ -87,9 +124,28 @@ def validate_guide(guide: Any, driver: Driver) -> None:
             if k not in elements:
                 errs.append(f"{where}: '{k}' is not an element")
 
+    def with_parents(keys: list[str]) -> list[str]:
+        """The elements and every element they are `within`, outermost last."""
+        out, todo = [], list(keys)
+        while todo:
+            k = todo.pop()
+            if k in out or k not in elements or not isinstance(elements[k], dict):
+                continue
+            out.append(k)
+            if isinstance(elements[k].get("within"), str):
+                todo.append(elements[k]["within"])
+        return out
+
+    def element_placeholders(key: str) -> set[str]:
+        return set(PLACEHOLDER.findall(repr(elements.get(key))))
+
     if "logged_out_when" in guide:
         if isinstance(guide["logged_out_when"], str):
             need_element("logged_out_when", guide["logged_out_when"])
+            for k in with_parents([guide["logged_out_when"]]):
+                if element_placeholders(k):
+                    errs.append(f"logged_out_when: element '{k}' has placeholders, but it is checked outside any "
+                                "action")
         else:
             errs.append("logged_out_when must name one element")
 
@@ -124,6 +180,7 @@ def validate_guide(guide: Any, driver: Driver) -> None:
         for lim in action.get("limits") or []:
             check_placeholders(f"action '{name}' limits", lim)
 
+        used: list[str] = []
         commits = 0
         for i, raw in enumerate(action.get("steps") or []):
             where = f"action '{name}' step {i + 1}"
@@ -143,6 +200,7 @@ def validate_guide(guide: Any, driver: Driver) -> None:
                 if verb not in COMMIT_STEPS:
                     errs.append(f"{where}: commit: true only goes on {sorted(COMMIT_STEPS)}")
             check_placeholders(where, arg)
+            used += elements_named(verb, arg)
             _check_step(where, verb, arg, driver, guide, need_element, errs)
         if commits > 1:
             errs.append(f"action '{name}': {commits} steps marked commit: true (at most one irreversible step)")
@@ -162,6 +220,13 @@ def validate_guide(guide: Any, driver: Driver) -> None:
                 errs.append(f"{where}: '{verb}' not available with the '{driver.kind}' driver")
             elif verb == "click_if_present":
                 need_element(where, arg)
+                used += elements_named(verb, arg)
+
+        # elements are filled in with the action's parameters when they are looked up
+        for k in sorted(set(with_parents(used))):
+            for ph in sorted(element_placeholders(k) - pnames):
+                errs.append(f"action '{name}': element '{k}' uses placeholder {{{ph}}}, which is not a parameter "
+                            f"of '{name}'")
 
     if errs:
         raise Abort("guide_error", f"{len(errs)} problem(s):\n  - " + "\n  - ".join(errs), errs)
@@ -197,8 +262,13 @@ def _check_step(where: str, verb: str, arg: Any, driver: Driver, guide: dict, ne
                 errs.append(f"{where}: url_matches is not a valid regex: {e}")
         else:
             need_element(where, a.get("target"))
-            if isinstance(arg, dict) and not ({"value_equals", "value_contains"} & set(a)):
-                errs.append(f"{where}: needs value_equals, value_contains or url_matches")
+            if isinstance(arg, dict) and not ({"value_equals", "value_contains", "value_matches"} & set(a)):
+                errs.append(f"{where}: needs value_equals, value_contains, value_matches or url_matches")
+            if "value_matches" in a and not PLACEHOLDER.search(str(a["value_matches"])):
+                try:
+                    re.compile(str(a["value_matches"]))
+                except re.error as e:
+                    errs.append(f"{where}: value_matches is not a valid regex: {e}")
     elif verb == "click":
         need_element(where, arg["target"] if isinstance(arg, dict) else arg)
     elif verb == "wait":
@@ -219,10 +289,33 @@ def _check_step(where: str, verb: str, arg: Any, driver: Driver, guide: dict, ne
         if "{" not in full and b.get("allowed_domains") and not host_allowed(full, b["allowed_domains"]):
             errs.append(f"{where}: {full!r} is not within allowed_domains")
     elif verb == "select":
-        a = mapping("target", "value")
+        # two forms: {target: <list or dropdown>, value: <option label>, by?} picks an option by its text;
+        # {target: <item>, open?: <dropdown>} (desktop) selects an element found by its own lookup, e.g. by id
+        a = mapping("target")
         need_element(where, a.get("target"))
-        if a.get("by", "label") not in ("label", "value"):
-            errs.append(f"{where}: by must be label or value")
+        if "value" in a:
+            if "open" in a:
+                errs.append(f"{where}: open goes with the item form (target: <item>, no value)")
+            if a.get("by", "label") not in ("label", "value"):
+                errs.append(f"{where}: by must be label or value")
+        elif driver.kind == "browser":
+            errs.append(f"{where}: missing 'value' (the browser selects an option of a <select> by its label or "
+                        "value)")
+        else:
+            if "by" in a:
+                errs.append(f"{where}: by goes with value")
+            if a.get("open"):
+                need_element(where, a["open"])
+            target = (guide.get("elements") or {}).get(a.get("target"))
+            if isinstance(target, dict) and not a.get("open") and not target.get("within"):
+                errs.append(f"{where}: the item '{a.get('target')}' needs `within: <list>` or the step needs "
+                            "`open: <dropdown>`, so the driver knows which control selects it")
+    elif verb == "check":
+        a = mapping("target", "checked")
+        need_element(where, a.get("target"))
+        v = a.get("checked")
+        if v is not None and not PLACEHOLDER.search(str(v)) and str(v).strip().lower() not in CHECKED_VALUES:
+            errs.append(f"{where}: checked must be one of {list(CHECKED_VALUES)} or a placeholder")
     elif verb == "press":
         a = mapping("key")
         if a.get("key") and not KEY_RE.fullmatch(str(a["key"])):

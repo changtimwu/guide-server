@@ -48,7 +48,7 @@ from typing import Any
 import yaml
 
 from drivers import Abort, BrowserDriver, Driver, Match, make_driver
-from guide_schema import host_allowed, resolve_url, step_verb, validate_guide
+from guide_schema import PLACEHOLDER, checked_value, host_allowed, resolve_url, step_verb, validate_guide
 
 POLL_S = 0.3
 # aborts that happen before the app is looked at, or that say something more specific than "logged out"
@@ -59,9 +59,9 @@ NOT_UI_REASONS = {"bad_params", "limit", "guide_error", "auth_state_error"}
 
 
 def fill(obj: Any, params: dict) -> Any:
-    """Substitute {param} placeholders in strings, recursively."""
+    """Substitute {param} placeholders in strings, recursively (regex counts like {4} are not placeholders)."""
     if isinstance(obj, str):
-        return re.sub(r"\{(\w+)\}", lambda m: str(params[m.group(1)]) if m.group(1) in params else m.group(0), obj)
+        return PLACEHOLDER.sub(lambda m: str(params[m.group(1)]) if m.group(1) in params else m.group(0), obj)
     if isinstance(obj, list):
         return [fill(x, params) for x in obj]
     if isinstance(obj, dict):
@@ -226,6 +226,25 @@ class Runner:
                     self._abort_cleanup(action, params, result)
         return result
 
+    def select_item(self, item_key: str, open_key: str | None, params: dict) -> str:
+        """Select an element found by its own lookup (e.g. a list item whose id is a chart number) through the
+        control that owns it: the dropdown to `open` first, or the list the item is `within`. Then read back."""
+        owner_key = open_key or self.elements[item_key]["within"]
+        owner = self.resolve(owner_key, params)
+        if open_key:
+            self.driver.expand(owner)  # a dropdown's items exist only while it is open (WPF, many others)
+            owner = self.resolve(owner_key, params)  # refs are per lookup: opening it changed the tree
+        item = self.resolve(item_key, params)
+        label = self.driver.select_item(item, owner, dropdown=bool(open_key))
+        if open_key:
+            box = self.resolve(open_key, params)
+            shown = (self.driver.value_of(box) or box.name or "").strip()  # TO CHECK on Windows: value or name
+            if shown != label:
+                raise Abort("verify_failed", f"'{open_key}' shows {shown!r} after selecting {label!r}")
+        elif self.driver.is_selected(self.resolve(item_key, params)) is not True:
+            raise Abort("verify_failed", f"'{item_key}' is not selected after selecting it")
+        return f"selected {label!r}"
+
     def logged_out(self) -> bool:
         """True if the guide's logged_out_when element is on screen (best effort: False if it can't be checked)."""
         key = self.guide.get("logged_out_when")
@@ -279,6 +298,8 @@ class Runner:
                 raise Abort("verify_failed", f"'{arg['target']}' value {actual!r} != {arg['value_equals']!r}")
             if "value_contains" in arg and str(arg["value_contains"]) not in actual:
                 raise Abort("verify_failed", f"'{arg['target']}' value {actual!r} lacks {arg['value_contains']!r}")
+            if "value_matches" in arg and not re.search(str(arg["value_matches"]), actual):
+                raise Abort("verify_failed", f"'{arg['target']}' value {actual!r} doesn't match {arg['value_matches']!r}")
             return f"value={actual!r}"
         if verb == "click":
             target = arg["target"] if isinstance(arg, dict) else arg
@@ -311,9 +332,19 @@ class Runner:
                 raise Abort("navigation_blocked", f"{url!r} is not within allowed_domains")
             self.driver.navigate(url)
             return f"url={self.driver.current_url()!r}"
-        if verb == "select":
+        if verb == "select" and "value" in arg:
             self.driver.select(self.resolve(arg["target"], params), str(arg["value"]), arg.get("by", "label"))
             return None
+        if verb == "select":
+            return self.select_item(arg["target"], arg.get("open"), params)
+        if verb == "check":
+            want = checked_value(arg["checked"])
+            self.driver.set_checked(self.resolve(arg["target"], params), want)
+            now = self.driver.is_checked(self.resolve(arg["target"], params))  # read back from a fresh lookup
+            if now is not want:
+                raise Abort("verify_failed", f"'{arg['target']}' is {'checked' if now else 'unchecked'} "
+                            f"after setting it {'checked' if want else 'unchecked'}")
+            return f"checked={want}"
         if verb == "press":
             target = self.resolve(arg["target"], params) if arg.get("target") else None
             res = self.driver.press(str(arg["key"]), target)

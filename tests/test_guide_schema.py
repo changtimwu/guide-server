@@ -57,7 +57,7 @@ def test_desktop_guide_problems(change, expect):
     ([{"click": "nope"}], "'nope' is not an element"),
     ([{"set_value": {"target": "symbol_box", "value": "{sym}"}}], "placeholder {sym} is not a parameter"),
     ([{"wait": {"appears": "buy_button", "gone": "buy_button"}}], "exactly one of appears / gone"),
-    ([{"verify": {"target": "symbol_box"}}], "needs value_equals, value_contains or url_matches"),
+    ([{"verify": {"target": "symbol_box"}}], "needs value_equals, value_contains, value_matches or url_matches"),
     ([{"precheck": {}}], "needs exists and/or absent"),
     ([{"precheck": ["buy_button"]}], "expected a mapping"),
     ([{"wait": {}}], "exactly one of appears / gone"),
@@ -131,3 +131,79 @@ def test_desktop_guides_may_name_a_logged_out_element():
     g = copy.deepcopy(DESKTOP)
     g["logged_out_when"] = next(iter(g["elements"]))
     r.Runner(g)
+
+
+# ---- W1 of #2: select items, check, value_matches, placeholders in elements, window ---------------------------
+
+NURSING = r.load_guide(ROOT / "guides" / "drafts" / "nursingmock.yaml")
+
+
+def test_the_nursing_draft_guide_is_valid():
+    r.Runner(NURSING)
+
+
+def with_elements(guide, **els):
+    g = copy.deepcopy(guide)
+    g["elements"].update(els)
+    return g
+
+
+@pytest.mark.parametrize("steps,expect", [
+    ([{"select": {"target": "buy_button"}}], "needs `within: <list>` or the step needs `open: <dropdown>`"),
+    ([{"select": {"target": "buy_button", "open": "nope"}}], "'nope' is not an element"),
+    ([{"select": {"target": "buy_button", "value": "x", "open": "symbol_box"}}], "open goes with the item form"),
+    ([{"select": {"target": "buy_button", "open": "symbol_box", "by": "label"}}], "by goes with value"),
+    ([{"check": {"target": "buy_button"}}], "missing 'checked'"),
+    ([{"check": {"target": "buy_button", "checked": "maybe"}}], "checked must be one of"),
+    ([{"verify": {"target": "symbol_box", "value_matches": "(["}}], "value_matches is not a valid regex"),
+])
+def test_new_desktop_step_problems(steps, expect):
+    assert any(expect in p for p in problems(with_steps(DESKTOP, steps))), problems(with_steps(DESKTOP, steps))
+
+
+def test_new_desktop_steps_are_fine():
+    g = with_elements(DESKTOP, lst={"native_id": "l"}, item={"native_id": "{chart}", "within": "lst"},
+                      combo={"native_id": "c"}, opt={"native_id": "o_{opt}"}, box={"native_id": "b"})
+    r.Runner(with_steps(g, [
+        {"select": {"target": "item"}}, {"select": {"target": "opt", "open": "combo"}},
+        {"check": {"target": "box", "checked": "{flag}"}}, {"check": {"target": "box", "checked": "no"}},
+        {"verify": {"target": "symbol_box", "value_matches": "^NR[0-9]{4}$"}},   # {4} is not a placeholder
+        {"select": {"target": "lst", "value": "05A-02"}},                          # the option-label form too
+    ], params=["chart", "opt", "flag"]))
+
+
+def test_browser_select_still_needs_a_value_and_check_is_desktop_only():
+    ps = problems(with_steps(WEB, [{"select": {"target": "type_select"}}, {"check": {"target": "symbol_box",
+                                                                                     "checked": "yes"}}]))
+    assert any("missing 'value'" in p for p in ps) and any("(check): not available" in p for p in ps)
+
+
+def test_element_placeholders_must_be_parameters_of_the_action_that_uses_them():
+    g = with_elements(DESKTOP, lst={"native_id": "l_{ward}"}, item={"native_id": "{chart}", "within": "lst"})
+    ps = problems(with_steps(g, [{"select": {"target": "item"}}], on_abort=[{"click_if_present": "item"}],
+                             params=["chart"]))
+    assert ps == ["action 'a': element 'lst' uses placeholder {ward}, which is not a parameter of 'a'"]
+
+
+def test_logged_out_element_has_no_placeholders():
+    g = with_elements(DESKTOP, gone={"native_id": "{x}"})
+    g["logged_out_when"] = "gone"
+    assert any("logged_out_when: element 'gone' has placeholders" in p for p in problems(g))
+
+
+@pytest.mark.parametrize("window,expect", [
+    ({"native_id": "W", "class": "x"}, "window: unknown keys ['class']"),
+    ({}, "window must be a mapping"),
+    ("W", "window must be a mapping"),
+    ({"native_id": "{w}"}, "without placeholders"),
+])
+def test_window_is_checked(window, expect):
+    g = copy.deepcopy(DESKTOP)
+    g["window"] = window
+    assert any(expect in p for p in problems(g)), problems(g)
+
+
+def test_window_is_for_desktop_guides():
+    g = copy.deepcopy(WEB)
+    g["window"] = {"native_id": "W"}
+    assert any("'window' is for desktop guides" in p for p in problems(g))

@@ -1,6 +1,7 @@
 # DRAFT guide for the WPF nursing-record mock (ipevolabs/win-uiauto, legacy_mock/), driven on Windows through
-# agent-desktop (UI Automation). It is written in the syntax we want, so it does NOT load yet: the checker lists the
-# missing features (see the planning issue). Nothing here was run against the app; the names come from its spec.
+# agent-desktop (UI Automation). It loads and runs end to end against an in-memory model of the mock
+# (tests/test_desktop_steps.py), but it has NOT been run against the real app yet (W2 of #2). Every "TO CHECK"
+# below is something only a run on Windows can answer.
 #
 # Run the mock and the Guide Server in the signed-in user's desktop session (a terminal on the desktop). From a
 # service, SSH or any other session-0 process, UI Automation sees no windows at all.
@@ -8,7 +9,7 @@
 # Every control is found by AutomationId (native_id), never by its zh-TW text. Parameters use ids too
 # (shift D/E/N, category general/vitals/…), so the API stays language-neutral.
 app: powershell                       # the mock is XAML hosted by Windows PowerShell 5.1, not its own .exe
-window: { native_id: NursingMainWindow }   # NEW: pick the app window by id (the PowerShell console is in the same app)
+window: { native_id: NursingMainWindow }   # pick the app window by id (the PowerShell console is in the same app)
 requires:
   headed: false                       # to check on Windows: do Invoke / Value / SelectionItem work in the background?
 
@@ -16,7 +17,7 @@ elements:
   main_window:    { native_id: NursingMainWindow }
   login_user:     { native_id: loginUser }
   patient_list:   { native_id: patientList }
-  # NEW: placeholders in locators. The list item's AutomationId IS the chart number, the row's IS the record id
+  # placeholders in lookups: the list item's AutomationId IS the chart number, the row's IS the record id
   patient_item:   { native_id: "{chart_no}", within: patient_list }
   chart_no_label: { native_id: ptChartNo }
   record_grid:    { native_id: recordGrid }
@@ -24,7 +25,8 @@ elements:
   edit_id:        { native_id: editId }                  # empty for a new record
   time_box:       { native_id: recordTime }
   shift_combo:    { native_id: shiftCombo }
-  shift_item:     { native_id: "shift_{shift}" }          # exists in the UIA tree only while the drop-down is open
+  shift_item:     { native_id: "shift_{shift}" }          # exists only while the drop-down is open. TO CHECK: inside
+                                                         # the main window, or in a popup window of its own?
   category_combo: { native_id: categoryCombo }
   category_item:  { native_id: "cat_{category}" }
   handoff_box:    { native_id: handoffCheck }
@@ -54,21 +56,22 @@ actions:
       - { name: note,     pattern: "(?s)(?=.*\\S).{1,500}" }                           # not blank, at most 500
     steps:
       - precheck:  { exists: [login_user, patient_list, save_ready], absent: [confirm_box, any_message] }
-      - select:    { target: patient_item }                  # NEW on desktop: SelectionItem.Select
+      - select:    { target: patient_item }                  # via its list: agent-desktop select <list> <item name>
       - verify:    { target: chart_no_label, value_contains: "{chart_no}" }
       - click:     { target: new_button }                    # selecting the same patient again doesn't clear
       - verify:    { target: edit_id, value_equals: "" }     # so the save below creates, never overwrites
       - set_value: { target: time_box, value: "{time}" }
       - verify:    { target: time_box, value_equals: "{time}" }
-      - select:    { target: shift_item, open: shift_combo } # NEW: expand the combo first, then select the item
+      - select:    { target: shift_item, open: shift_combo } # expand, select, collapse; TO CHECK: the combo's
+                                                             # selected text is read back from its value or name
       - select:    { target: category_item, open: category_combo }
-      - check:     { target: handoff_box, checked: "{handoff}" }   # NEW: TogglePattern, idempotent
+      - check:     { target: handoff_box, checked: "{handoff}" }   # agent-desktop check / uncheck, read back
       - set_value: { target: note_box, value: "{note}" }
       - verify:    { target: note_box, value_equals: "{note}" }
       - click:     { target: save_button }
         commit: true                                         # --dry-run stops here; nothing is written
       - wait:      { appears: save_ready, timeout_ms: 10000, fail_if: [save_failed] }
-      - verify:    { target: edit_id, value_matches: "^NR[0-9]{4}$" }   # NEW: regex check
+      - verify:    { target: edit_id, value_matches: "^NR[0-9]{4}$" }   # regex; {4} is not a placeholder
       - read:      { target: edit_id }                       # the new record id, e.g. NR0006
     on_abort:
       - click_if_present: confirm_no
