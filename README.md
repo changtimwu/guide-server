@@ -466,7 +466,7 @@ actions:
 | Step | Drivers | What it does |
 |---|---|---|
 | `precheck` | all | `exists` / `absent` |
-| `set_value` | all | Sets a field. Uses `type` instead when the guide is headed |
+| `set_value` | all | Sets a field. Uses `type` instead when the guide is headed, unless `requires.text_input: semantic` |
 | `verify` | all | `value_equals` / `value_contains` / `value_matches` (a regex, searched) on an element |
 | `verify: {url_matches}` | browser | The page URL matches a regex, e.g. still on the expected site before the commit |
 | `click` | all | Clicks an element |
@@ -497,7 +497,7 @@ Top-level keys:
 | `version` | all | `2` for guides that use browser steps; omit for desktop guides |
 | `app` | all | App name. The desktop driver finds the app by it; elsewhere it is a label |
 | `driver` | all | `desktop` (default) or `browser` |
-| `requires` | desktop | `headed: true` switches to physical input |
+| `requires` | desktop | `headed: true` switches to physical input. `text_input: typed` (default) or `semantic`: how a headed guide enters text |
 | `window` | desktop | Which of the app's windows to drive, chosen at the start of each run: `{native_id, title, contains}`, any of them. Zero or several matching windows abort the run. Lookups with a `surface` stay app-wide |
 | `browser` | browser | Session settings, below |
 | `logged_out_when` | all | An element that shows only when logged out. An abort before the commit step while it shows becomes `auth_expired` |
@@ -558,6 +558,21 @@ Use `pick` only when duplicates are expected; otherwise more than one match abor
 
 `requires.headed: true` switches the runner to physical input. Some apps need it because their buttons don't accept
 a background press (see WeChat below). The app then takes the foreground, so run it on a dedicated machine.
+A headed guide types text as real keystrokes. Where that fails, as in a WPF text box ("lost focus before
+physical input delivery"), `requires.text_input: semantic` sets the value through accessibility instead.
+
+**Windows (UI Automation).** Measured with agent-desktop 1.4.0 on a WPF app ([#2](https://github.com/changtimwu/guide-server/issues/2)):
+- Run the Guide Server from a terminal on the signed-in desktop. A process in session 0 (a service, SSH, some
+  remote shells) sees no windows at all.
+- A list or grid without its own Select action has its item clicked instead (a grid row: one of its cells).
+- A drop-down opens only headed. Its choice is read back from the chosen item's `selected` state.
+- A MessageBox is a modal child window of its owner, found in the owner's window scope by its standard ids
+  (text `65535`, Yes `6`, No `7`). There is no `alert` surface. In headed mode the driver focuses a button in a
+  child window, then clicks it in the background: a physical click there is swallowed.
+- A label's text is its name. A grid reads as JSON rows: `[{"_row": id, <column header>: value, …}]`.
+- `states: [enabled]` is checked as "not disabled": agent-desktop has no `enabled` state to filter on.
+- On Windows the driver runs the agent-desktop exe from the npm package (subprocess can't start npm's `.cmd`
+  shim) and reads its output as UTF-8.
 
 **How to produce a guide:** have an LLM agent run `snapshot -i` and `find` on the target screens (using a paper or
 simulated account) and try each step: agent-desktop for a desktop app, agent-browser for a web app. It writes the
@@ -596,10 +611,10 @@ fake trading app driver, `tests/test_runner_core.py` (14 tests):
 **Guide checker, no GUI:** `tests/test_guide_schema.py` (53 tests). The shipped guides and the nursing draft
 are valid, every kind of problem is caught, and all problems are reported together.
 
-**Desktop steps, no GUI:** `tests/test_desktop_steps.py` (28 tests), for
+**Desktop steps, no GUI:** `tests/test_desktop_steps.py` (40 tests), for
 [#2](https://github.com/changtimwu/guide-server/issues/2):
 - The draft `guides/drafts/nursingmock.yaml` runs against `FakeNursing`, an in-memory model of the WPF
-  nursing-record mock (its AutomationIds and behaviour from its spec; the real app is Windows-only):
+  nursing-record mock (its AutomationIds, and its UI Automation tree as agent-desktop showed it on Windows in W2):
   - add a record with every field, also for the patient already selected (New clears the editor first);
   - a dry run saves nothing; bad parameters touch nothing;
   - a dropdown that shows something else, or a checkbox that didn't change, stops the run before Save;
@@ -610,6 +625,9 @@ are valid, every kind of problem is caught, and all problems are reported togeth
 - The desktop driver's exact agent-desktop commands: the window is chosen once per run by id, title or a
   contained element; lookups with a surface stay app-wide; no or several matching windows abort with
   `dispatched: false`; `select`, `collapse`, `expand`, `check` / `uncheck` and `is --property`.
+- What W2 found on Windows: a list or grid without Select has its item clicked (a grid row through a cell); a
+  drop-down is never clicked instead; `enabled` is checked as not `disabled`; a label reads as its name and a grid
+  as JSON rows; headed, a button in a child window is focused, then clicked in the background; `text_input`.
 
 **Browser driver:** `tests/test_browser_driver.py` (39 tests) runs `mock-web/` in real headless Chrome through
 agent-browser. It is skipped if agent-browser is not installed.
@@ -670,7 +688,7 @@ the MockTrader table below, automated for the web app:
 | mTLS | No client certificate → refused; with one → order placed |
 | Shutdown | SIGTERM closes the server's browser session; the token isn't in the log |
 
-All 147 tests pass, in about 80 s per run.
+All 159 tests pass on macOS, in about 75 s per run. On Windows, the macOS-only tests are skipped.
 
 **MockTrader:** run on macOS 26 with agent-desktop 1.4.0. All runs were headless. The whole table below was
 rerun after the driver refactor, with the same results.
@@ -701,8 +719,8 @@ app fails a click by itself.
 ## Known limits
 
 - A single shared token: no per-client tokens or rotation. TLS certificates are reloaded only on restart.
-- Desktop guides find the app's window by app name, or by a fixed `window_id` per element. There is no lookup of
-  a window by its title yet.
+- Desktop guides find the app's window by app name, by the guide's `window` (id, title or a contained element),
+  or by a fixed `window_id` per element.
 - Saved web logins:
   - the file is plain JSON protected only by `0600` (agent-browser's `AGENT_BROWSER_ENCRYPTION_KEY` encryption
     isn't supported by the replay);

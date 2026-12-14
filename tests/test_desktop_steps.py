@@ -1,13 +1,15 @@
 """W1 of #2: item selection, checkboxes, regex checks, placeholders in elements and window choice, no GUI.
 
 - The draft nursing guide runs end to end against FakeNursing, an in-memory model of the WPF nursing-record mock
-  (its AutomationIds and behaviour as its spec describes them; the real app is Windows-only).
+  (its AutomationIds, and its UIA tree as agent-desktop 1.4.0 showed it on Windows in W2: labels carry their text
+  as name, combo items stay under the box once opened, the MessageBox is a modal child window).
 - DesktopDriver's new commands are checked against a scripted agent-desktop (the exact argv it would run).
 
   uv run --with pyyaml --with pytest pytest tests/
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -41,6 +43,7 @@ class FakeNursing(Driver):
         self.row: str | None = None
         self.editor = self._blank()
         self.expanded: set[str] = set()
+        self.realized: set[str] = set()  # combo boxes opened at least once: WPF keeps their items in the tree
         self.saving = 0                 # lookups left until a save completes (btnSave disabled meanwhile)
         self.box: str | None = None     # record id the delete confirmation asks about
         self.status = "就緒"
@@ -73,35 +76,38 @@ class FakeNursing(Driver):
     def _elements(self) -> list[dict]:
         e = self.editor
         els = [
-            {"ref": "loginUser", "native_id": "loginUser", "value": "N0123 王小明 護理師"},
+            {"ref": "loginUser", "native_id": "loginUser", "name": "N0123 王小明 護理師"},
             {"ref": "patientList", "native_id": "patientList", "role": "list"},
-            {"ref": "ptChartNo", "native_id": "ptChartNo", "value": f"病歷號：{self.patient}"},
+            {"ref": "ptChartNo", "native_id": "ptChartNo", "name": f"病歷號：{self.patient}"},
             {"ref": "recordGrid", "native_id": "recordGrid", "role": "datagrid",
              "value": "\n".join(x["id"] for x in self.records[self.patient])},
-            {"ref": "editId", "native_id": "editId", "value": e["id"]},
+            {"ref": "editId", "native_id": "editId", "name": e["id"] or None},
             {"ref": "recordTime", "native_id": "recordTime", "value": e["time"]},
-            {"ref": "shiftCombo", "native_id": "shiftCombo", "value": e["shift"]},
-            {"ref": "categoryCombo", "native_id": "categoryCombo", "value": e["cat"]},
+            {"ref": "shiftCombo", "native_id": "shiftCombo", "value": e["shift"] if "wrong_combo" in self.inject else ""},
+            {"ref": "categoryCombo", "native_id": "categoryCombo", "value": ""},
             {"ref": "handoffCheck", "native_id": "handoffCheck"},
             {"ref": "noteText", "native_id": "noteText", "value": e["note"]},
             {"ref": "btnNew", "native_id": "btnNew"},
-            {"ref": "btnSave", "native_id": "btnSave", "states": [] if self.saving else ["enabled"]},
+            {"ref": "btnSave", "native_id": "btnSave", "states": ["disabled"] if self.saving else []},
             {"ref": "btnDelete", "native_id": "btnDelete"},
-            {"ref": "statusText", "native_id": "statusText", "value": self.status, "text": self.status},
+            {"ref": "statusText", "native_id": "statusText", "name": self.status, "text": self.status},
         ]
         els += [{"ref": f"pt:{c}", "native_id": c, "name": n, "in": "patientList"} for c, n in self.patients.items()]
         els += [{"ref": f"row:{x['id']}", "native_id": x["id"], "name": x["id"], "in": "recordGrid"}
                 for x in self.records[self.patient]]
-        if "shiftCombo" in self.expanded:  # WPF creates the items only while the drop-down is open
-            els += [{"ref": f"item:shift_{k}", "native_id": f"shift_{k}", "name": v} for k, v in SHIFTS.items()]
-        if "categoryCombo" in self.expanded:
-            els += [{"ref": f"item:cat_{k}", "native_id": f"cat_{k}", "name": v} for k, v in CATS.items()]
+        for combo, prefix, items in (("shiftCombo", "shift", SHIFTS), ("categoryCombo", "cat", CATS)):
+            if combo in self.realized:  # WPF creates the items when the box is first opened, then keeps them
+                els += [{"ref": f"item:{prefix}_{k}", "native_id": f"{prefix}_{k}", "name": v, "in": combo}
+                        for k, v in items.items()]
+                if combo in self.expanded:  # the open popup shows them a second time, outside the box
+                    els += [{"ref": f"popup:{prefix}_{k}", "native_id": f"{prefix}_{k}", "name": v}
+                            for k, v in items.items()]
         if self.box:
             asked = "NR9999" if "box_names_other" in self.inject else self.box
-            els += [{"ref": "box:text", "native_id": "65535", "surface": "alert",
-                     "value": f"確定要刪除紀錄 {asked} 嗎？此動作無法復原。"},
-                    {"ref": "box:yes", "native_id": "6", "surface": "alert", "name": "是"},
-                    {"ref": "box:no", "native_id": "7", "surface": "alert", "name": "否"}]
+            els += [{"ref": "box", "role": "window", "name": "確認刪除", "states": ["modal"]},
+                    {"ref": "box:text", "native_id": "65535", "name": f"確定要刪除紀錄 {asked} 嗎？此動作無法復原。"},
+                    {"ref": "box:yes", "native_id": "6", "name": "Yes"},
+                    {"ref": "box:no", "native_id": "7", "name": "No"}]
         return els
 
     def find(self, loc: dict, within: Match | None = None) -> list[Match]:
@@ -114,7 +120,8 @@ class FakeNursing(Driver):
                 continue
             if "text" in loc and loc["text"] not in (el.get("text") or ""):
                 continue
-            if any(st not in el.get("states", ["enabled"]) for st in loc.get("states", [])):
+            states = el.get("states", [])
+            if any(("disabled" in states) if st == "enabled" else (st not in states) for st in loc.get("states", [])):
                 continue
             if within and el.get("in") != within.ref:
                 continue
@@ -143,8 +150,12 @@ class FakeNursing(Driver):
     def set_value(self, m: Match, value: str) -> None:
         self.editor[{"recordTime": "time", "noteText": "note"}[m.ref]] = value
 
+    def value_of(self, m: Match) -> str | None:
+        return m.value if m.value is not None else m.name  # as DesktopDriver: a label's text is its name
+
     def expand(self, m: Match) -> None:
         self.expanded.add(m.ref)
+        self.realized.add(m.ref)
 
     def select_item(self, item: Match, owner: Match, dropdown: bool) -> str:
         if owner.ref == "patientList":
@@ -164,7 +175,8 @@ class FakeNursing(Driver):
         return item.name
 
     def is_selected(self, m: Match) -> bool | None:
-        return m.ref in (f"pt:{self.patient}", f"row:{self.row}")
+        chosen = {self.editor["shift"], self.editor["cat"]}
+        return m.ref in (f"pt:{self.patient}", f"row:{self.row}") or (m.ref.startswith("item:") and m.name in chosen)
 
     def set_checked(self, m: Match, checked: bool) -> None:
         if "no_check" not in self.inject:
@@ -174,7 +186,7 @@ class FakeNursing(Driver):
         return self.editor["handoff"]
 
     def dialog_text(self, surfaces: list[str] | None) -> str:
-        return "\n".join(el.get("value") or el.get("name") or "" for el in self._elements() if el.get("surface"))
+        return ""  # no alert / sheet surface on Windows: the guide reads the box's text element instead
 
     def screenshot(self, path: Path) -> bool:
         return False
@@ -291,10 +303,12 @@ class Scripted:
 
     def __init__(self, answer):
         self.calls: list[list[str]] = []
+        self.headed: list[bool | None] = []  # each call's headed override (None: the guide's setting)
         self.answer = answer
 
     def __call__(self, *args, stdin=None, headed=None, timeout=60):
         self.calls.append(list(args))
+        self.headed.append(headed)
         return self.answer(list(args))
 
 
@@ -393,3 +407,96 @@ def test_a_failed_select_is_an_action_failure():
     with pytest.raises(Abort) as e:
         d.select_item(Match(ref="@s:e7", name="x"), Match(ref="@s:e3"), dropdown=False)
     assert e.value.reason == "action_failed"
+
+
+# ---- DesktopDriver: what W2 found on Windows (agent-desktop 1.4.0, the WPF nursing mock) ---------------------
+
+NOT_SUPPORTED = {"ok": False, "error": {"code": "ACTION_NOT_SUPPORTED", "message": "Select or Click is not available",
+                                        "disposition": {"delivery": "not_delivered", "retry": "safe"}}}
+
+
+def test_a_list_without_select_selects_its_item_by_clicking_it():
+    d, calls = desktop({}, lambda a: NOT_SUPPORTED if a[0] == "select" else ok({}))
+    item = Match(ref="@s:e14", name="1000457", raw={"role": "option"})
+    assert d.select_item(item, Match(ref="@s:e12"), dropdown=False) == "1000457"
+    assert calls.calls == [["select", "@s:e12", "1000457"], ["click", "@s:e14"]]
+
+
+def test_a_grid_row_is_selected_through_one_of_its_cells():
+    def answer(args):
+        if args[0] == "select":
+            return NOT_SUPPORTED
+        if args[0] == "find":
+            return ok({"matches": [{"ref_id": "@s:e27", "role": "cell"}, {"ref_id": "@s:e28", "role": "cell"}]})
+        return ok({})
+    d, calls = desktop({}, answer)
+    d.select_item(Match(ref="@s:e25", name="NR0001", raw={"role": "row"}), Match(ref="@s:e17"), dropdown=False)
+    assert calls.calls[1] == ["find", "--app", "powershell", "--root", "@s:e25", "--role", "cell"]
+    assert calls.calls[2] == ["click", "@s:e27"]
+
+
+def test_a_dropdown_that_refuses_select_is_not_clicked_instead():
+    d, calls = desktop({}, lambda a: NOT_SUPPORTED)
+    with pytest.raises(Abort):
+        d.select_item(Match(ref="@s:e7", name="小夜班"), Match(ref="@s:e3"), dropdown=True)
+    assert calls.calls == [["select", "@s:e3", "小夜班"]]
+
+
+def test_enabled_is_checked_as_not_disabled():
+    d, calls = desktop({}, lambda a: ok({"matches": [{"ref_id": "@s:e1", "states": ["disabled"]},
+                                                     {"ref_id": "@s:e2", "states": ["focused"]}]}))
+    assert [m.ref for m in d.find({"native_id": "btnSave", "states": ["enabled", "focused"]})] == ["@s:e2"]
+    assert calls.calls == [["find", "--app", "powershell", "--native-id", "btnSave", "--state", "focused"]]
+
+
+def test_a_label_reads_as_its_name_and_a_field_as_its_value():
+    d, _ = desktop({}, lambda a: ok({}))
+    assert d.value_of(Match(ref="", name="病歷號：1000231", raw={"role": "statictext"})) == "病歷號：1000231"
+    assert d.value_of(Match(ref="@s:e45", name="yyyy/MM/dd HH:mm", value="", raw={"role": "textfield"})) == ""
+
+
+def test_a_grid_reads_as_rows_of_column_values():
+    tree = {"role": "grid", "children": [
+        {"role": "group", "children": [{"role": "column", "name": "編號"}, {"role": "column", "name": "班別"}]},
+        {"role": "row", "name": "NR0001", "children": [
+            {"role": "column"},  # the row header: no name
+            {"role": "cell", "name": "NR0001", "value": "NR0001"}, {"role": "cell", "name": "白班", "value": "白班"}]},
+        {"role": "row", "name": "NR0002", "children": [
+            {"role": "cell", "name": "NR0002", "value": "NR0002"}, {"role": "cell", "name": "給藥", "value": None}]}]}
+    d, calls = desktop({}, lambda a: ok({"tree": tree}))
+    got = d.value_of(Match(ref="@s:e17", raw={"role": "grid"}))
+    assert calls.calls == [["snapshot", "--app", "powershell", "--root", "@s:e17"]]
+    assert json.loads(got) == [{"_row": "NR0001", "編號": "NR0001", "班別": "白班"},
+                               {"_row": "NR0002", "編號": "NR0002", "班別": "給藥"}]
+
+
+BOX_BUTTON = Match(ref="@s:e3", name="Yes", raw={"path": ["window:護理資訊系統 (模擬)", "window:確認刪除"]})
+MAIN_BUTTON = Match(ref="@s:e52", name="新增", raw={"path": ["window:護理資訊系統 (模擬)", "tablist", "tab:護理紀錄"]})
+
+
+def test_headed_a_button_in_a_child_window_is_focused_then_clicked_headless():
+    d, calls = desktop({"requires": {"headed": True}}, lambda a: ok({"disposition": {"delivery": "delivered_verified"}}))
+    d.click(BOX_BUTTON)
+    d.click(MAIN_BUTTON)
+    assert calls.calls == [["focus", "@s:e3"], ["click", "@s:e3"], ["click", "@s:e52"]]
+    assert calls.headed == [None, False, None]  # focus headed, then the box's button clicked headless
+
+
+def test_headless_nothing_is_focused_first():
+    d, calls = desktop({}, lambda a: ok({"disposition": {"delivery": "delivered_verified"}}))
+    d.click(BOX_BUTTON)
+    assert calls.calls == [["click", "@s:e3"]]
+
+
+@pytest.mark.parametrize("requires,verb", [({}, "set-value"), ({"headed": True}, "type"),
+                                           ({"headed": True, "text_input": "semantic"}, "set-value")])
+def test_how_text_is_entered(requires, verb):
+    d, calls = desktop({"requires": requires}, lambda a: ok({}))
+    d.set_value(Match(ref="@s:e45"), "2026/12/14 09:30")
+    assert calls.calls == [[verb, "@s:e45", "--stdin"]]
+
+
+def test_an_unknown_text_input_is_a_guide_error():
+    with pytest.raises(Abort) as e:
+        r.Runner({**GUIDE, "requires": {"headed": True, "text_input": "paste"}})
+    assert "requires.text_input" in e.value.detail

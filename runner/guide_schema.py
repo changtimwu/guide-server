@@ -15,6 +15,9 @@ from drivers.browser import host_allowed
 
 TOP_KEYS = {"version", "app", "driver", "browser", "window", "requires", "elements", "actions", "logged_out_when"}
 WINDOW_KEYS = {"native_id", "title", "contains"}   # desktop: which of the app's windows to drive
+# desktop, headed: how set_value enters text: typed keys (the default; e.g. Teams' compose box needs them) or the
+# accessibility value (a WPF TextBox: headed `type` there fails with "lost focus before physical input delivery")
+TEXT_INPUT_VALUES = ("typed", "semantic")
 BROWSER_KEYS = {"start_url", "allowed_domains", "session", "headed", "state"}
 ACTION_KEYS = {"params", "limits", "steps", "on_abort"}
 PARAM_KEYS = {"name", "pattern", "type", "min", "max", "allowed"}
@@ -105,6 +108,9 @@ def validate_guide(guide: Any, driver: Driver) -> None:
                 errs.append(f"window: unknown keys {sorted(unknown)} (known: {sorted(WINDOW_KEYS)})")
             if any(not isinstance(v, str) or not v or PLACEHOLDER.search(v) for v in w.values()):
                 errs.append("window: values must be non-empty strings without placeholders")
+    text_input = (guide.get("requires") or {}).get("text_input")
+    if text_input is not None and text_input not in TEXT_INPUT_VALUES:
+        errs.append(f"requires.text_input must be one of {list(TEXT_INPUT_VALUES)}, got {text_input!r}")
 
     elements: dict = guide.get("elements") or {}
     for key, loc in elements.items():

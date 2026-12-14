@@ -1,7 +1,7 @@
 # DRAFT guide for the WPF nursing-record mock (ipevolabs/win-uiauto, legacy_mock/), driven on Windows through
-# agent-desktop (UI Automation). It loads and runs end to end against an in-memory model of the mock
-# (tests/test_desktop_steps.py), but it has NOT been run against the real app yet (W2 of #2). Every "TO CHECK"
-# below is something only a run on Windows can answer.
+# agent-desktop (UI Automation). It runs end to end against an in-memory model of the mock
+# (tests/test_desktop_steps.py). Its lookups and steps were checked against the real app with agent-desktop 1.4.0
+# (W2 of #2), but only dry runs and read_records were run there: no record was saved or deleted yet (W3).
 #
 # Run the mock and the Guide Server in the signed-in user's desktop session (a terminal on the desktop). From a
 # service, SSH or any other session-0 process, UI Automation sees no windows at all.
@@ -11,7 +11,10 @@
 app: powershell                       # the mock is XAML hosted by Windows PowerShell 5.1, not its own .exe
 window: { native_id: NursingMainWindow }   # pick the app window by id (the PowerShell console is in the same app)
 requires:
-  headed: false                       # to check on Windows: do Invoke / Value / SelectionItem work in the background?
+  headed: true    # a ComboBox can only be opened headed (POLICY_DENIED headless), and a MessageBox button needs focus
+                  # first (headless: the first click only focuses it). Clicks, set_value, check, list / row selection
+                  # and every read do work headless on this app.
+  text_input: semantic   # set_value through ValuePattern: headed `type` into a WPF TextBox fails ("lost focus")
 
 elements:
   main_window:    { native_id: NursingMainWindow }
@@ -19,31 +22,35 @@ elements:
   patient_list:   { native_id: patientList }
   # placeholders in lookups: the list item's AutomationId IS the chart number, the row's IS the record id
   patient_item:   { native_id: "{chart_no}", within: patient_list }
-  chart_no_label: { native_id: ptChartNo }
-  record_grid:    { native_id: recordGrid }
-  record_row:     { native_id: "{record_id}", within: record_grid }
-  edit_id:        { native_id: editId }                  # empty for a new record
+  chart_no_label: { native_id: ptChartNo }                # a TextBlock: its text "病歷號：1000231" is its name
+  record_grid:    { native_id: recordGrid }              # read as JSON rows: {"_row": id, <column header>: value}
+  record_row:     { native_id: "{record_id}", within: record_grid }   # selected by clicking one of its cells
+  edit_id:        { native_id: editId }                  # a TextBlock; no name at all while empty
   time_box:       { native_id: recordTime }
   shift_combo:    { native_id: shiftCombo }
-  shift_item:     { native_id: "shift_{shift}" }          # exists only while the drop-down is open. TO CHECK: inside
-                                                         # the main window, or in a popup window of its own?
+  # A ComboBox's items exist once it has been opened. While it is open each item is there twice: in its popup
+  # (a child window) and under the combo box, so the item is looked up within the box. The box itself has no
+  # value or name; the chosen item reads back as selected.
+  shift_item:     { native_id: "shift_{shift}", within: shift_combo }
   category_combo: { native_id: categoryCombo }
-  category_item:  { native_id: "cat_{category}" }
+  category_item:  { native_id: "cat_{category}", within: category_combo }
   handoff_box:    { native_id: handoffCheck }
   note_box:       { native_id: noteText }
   new_button:     { native_id: btnNew }
   save_button:    { native_id: btnSave }
-  save_ready:     { native_id: btnSave, states: [enabled] }   # disabled for ~0.8 s while the mock "saves"
+  save_ready:     { native_id: btnSave, states: [enabled] }   # disabled for ~0.8 s while the mock "saves" (the
+                                                               # driver checks "enabled" as "not disabled")
   delete_button:  { native_id: btnDelete }
   status:         { native_id: statusText }
-  # the delete confirmation: a Win32 MessageBox (#32770), a child of the main window. TO CHECK: how agent-desktop
-  # exposes it (an `alert` surface, or a child window), and whether its standard ids are stable
-  confirm_box:    { surface: alert, native_id: "65535" }    # the message text
-  confirm_yes:    { surface: alert, native_id: "6" }
-  confirm_no:     { surface: alert, native_id: "7" }
+  # the delete confirmation: a Win32 MessageBox (#32770, title 確認刪除). agent-desktop shows it as a modal child
+  # `window` of the main window, so it is found in the main window's scope; there is no `alert` surface on Windows
+  # and `--surface sheet` refuses it. Its standard ids: text 65535 (its name), Yes 6, No 7.
+  confirm_box:    { native_id: "65535" }                     # "確定要刪除紀錄 NR0001 嗎？此動作無法復原。"
+  confirm_yes:    { native_id: "6" }
+  confirm_no:     { native_id: "7" }
   # things that must never be silently ignored
   save_failed:    { native_id: statusText, text: "儲存失敗" }   # a safety net only: params are checked first
-  any_message:    { surface: alert }                         # e.g. a nav button's "not available" box
+  any_message:    { role: window, states: [modal] }          # any MessageBox, e.g. a nav button's "not available"
 
 actions:
   add_record:
@@ -62,8 +69,7 @@ actions:
       - verify:    { target: edit_id, value_equals: "" }     # so the save below creates, never overwrites
       - set_value: { target: time_box, value: "{time}" }
       - verify:    { target: time_box, value_equals: "{time}" }
-      - select:    { target: shift_item, open: shift_combo } # expand, select, collapse; TO CHECK: the combo's
-                                                             # selected text is read back from its value or name
+      - select:    { target: shift_item, open: shift_combo } # expand, select, collapse (headed), read back
       - select:    { target: category_item, open: category_combo }
       - check:     { target: handoff_box, checked: "{handoff}" }   # agent-desktop check / uncheck, read back
       - set_value: { target: note_box, value: "{note}" }
@@ -87,8 +93,8 @@ actions:
       - verify:    { target: edit_id, value_equals: "{record_id}" }
       - click:     { target: delete_button }
       - wait:      { appears: confirm_yes, timeout_ms: 5000 }
-      - verify_dialog_shows: ["{record_id}"]                 # the box must name the record we mean
-      - click:     { target: confirm_yes }
+      - verify:    { target: confirm_box, value_contains: "{record_id}" }   # the box must name the record
+      - click:     { target: confirm_yes }                   # focused headed, then clicked headless (driver)
         commit: true
       - wait:      { gone: record_row, timeout_ms: 5000 }
     on_abort:
@@ -101,4 +107,4 @@ actions:
       - precheck:  { exists: [login_user, patient_list], absent: [confirm_box, any_message] }
       - select:    { target: patient_item }
       - verify:    { target: chart_no_label, value_contains: "{chart_no}" }
-      - read:      { target: record_grid }                   # TO CHECK: what agent-desktop returns for a DataGrid
+      - read:      { target: record_grid }                   # [{"_row": "NR0001", "編號": "NR0001", …}, …]

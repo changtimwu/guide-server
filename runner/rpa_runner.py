@@ -237,8 +237,13 @@ class Runner:
         item = self.resolve(item_key, params)
         label = self.driver.select_item(item, owner, dropdown=bool(open_key))
         if open_key:
+            # A WPF ComboBox has no value or name of its own, but its items stay in the tree (Windows, #2): the
+            # item reads back as selected. Where the items are gone once it is closed, the box shows the label.
+            items = self.matches(item_key, params)
+            if len(items) == 1 and self.driver.is_selected(items[0]) is True:
+                return f"selected {label!r}"
             box = self.resolve(open_key, params)
-            shown = (self.driver.value_of(box) or box.name or "").strip()  # TO CHECK on Windows: value or name
+            shown = (self.driver.value_of(box) or box.name or "").strip()
             if shown != label:
                 raise Abort("verify_failed", f"'{open_key}' shows {shown!r} after selecting {label!r}")
         elif self.driver.is_selected(self.resolve(item_key, params)) is not True:
