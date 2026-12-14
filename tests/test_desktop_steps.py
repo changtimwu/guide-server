@@ -462,7 +462,7 @@ def test_a_grid_reads_as_rows_of_column_values():
             {"role": "column"},  # the row header: no name
             {"role": "cell", "name": "NR0001", "value": "NR0001"}, {"role": "cell", "name": "白班", "value": "白班"}]},
         {"role": "row", "name": "NR0002", "children": [
-            {"role": "cell", "name": "NR0002", "value": "NR0002"}, {"role": "cell", "name": "給藥", "value": "給藥"}]}]}
+            {"role": "cell", "name": "NR0002", "value": "NR0002"}, {"role": "cell", "name": "給藥", "value": None}]}]}
     d, calls = desktop({}, lambda a: ok({"tree": tree}))
     got = d.value_of(Match(ref="@s:e17", raw={"role": "grid"}))
     assert calls.calls == [["snapshot", "--app", "powershell", "--root", "@s:e17"]]

@@ -190,7 +190,7 @@ class DesktopDriver(Driver):
                 cells = [c for c in n.get("children", []) if c.get("role") == "cell"]
                 row = {"_row": n.get("name")}
                 for i, c in enumerate(cells):
-                    row[headers[i] if i < len(headers) else str(i)] = c.get("value", c.get("name"))
+                    row[headers[i] if i < len(headers) else str(i)] = c["value"] if c.get("value") is not None else c.get("name")
                 rows.append(row)
                 return
             for c in n.get("children", []):
