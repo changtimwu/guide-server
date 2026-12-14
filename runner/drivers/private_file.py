@@ -53,69 +53,84 @@ def exposure(path: Path) -> str | None:
 
 def fix_hint(path: Path) -> str:
     if sys.platform == "win32":
-        return f'icacls "{path}" /inheritance:r /grant:r "%USERNAME%:F"'
+        # cmd syntax; in PowerShell use $env:USERNAME, and in Git Bash write //inheritance:r //grant:r
+        return f'icacls "{path}" /inheritance:r /grant:r "%USERNAME%:F" (in cmd)'
     return f"chmod 600 {path}"
 
 
 # ---- Windows: the file's DACL through advapi32 ---------------------------------------------------------------
+# Every call gets explicit argtypes/restype: without them ctypes passes Python ints as 32-bit C ints, and a 64-bit
+# handle or pointer (e.g. GetCurrentProcess's pseudo-handle -1) overflows (found on Windows in W3 of #2).
 
-def _sid_string(psid) -> str:
-    import ctypes
-    from ctypes import wintypes
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    s = wintypes.LPWSTR()
-    if not advapi32.ConvertSidToStringSidW(ctypes.c_void_p(psid), ctypes.byref(s)):
+_WIN = None
+
+
+def _win():
+    global _WIN
+    if _WIN is None:
+        import ctypes
+        from ctypes import wintypes as w
+        a = ctypes.WinDLL("advapi32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        P = ctypes.POINTER
+        for fn, res, args in [
+            (k.GetCurrentProcess, w.HANDLE, []),
+            (k.CloseHandle, w.BOOL, [w.HANDLE]),
+            (k.LocalFree, ctypes.c_void_p, [ctypes.c_void_p]),
+            (a.OpenProcessToken, w.BOOL, [w.HANDLE, w.DWORD, P(w.HANDLE)]),
+            (a.GetTokenInformation, w.BOOL, [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, P(w.DWORD)]),
+            (a.ConvertSidToStringSidW, w.BOOL, [ctypes.c_void_p, P(ctypes.c_void_p)]),
+            # path, SE_OBJECT_TYPE, SECURITY_INFORMATION, owner, group, dacl, sacl, security descriptor
+            (a.GetNamedSecurityInfoW, w.DWORD, [w.LPCWSTR, ctypes.c_int, w.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+                                                P(ctypes.c_void_p), ctypes.c_void_p, P(ctypes.c_void_p)]),
+            (a.GetAce, w.BOOL, [ctypes.c_void_p, w.DWORD, P(ctypes.c_void_p)]),
+        ]:
+            fn.restype, fn.argtypes = res, args
+        _WIN = (ctypes, w, a, k)
+    return _WIN
+
+
+def _sid_string(psid: int) -> str:
+    ctypes, _, a, k = _win()
+    s = ctypes.c_void_p()
+    if not a.ConvertSidToStringSidW(psid, ctypes.byref(s)):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        return s.value
+        return ctypes.wstring_at(s.value)
     finally:
-        kernel32.LocalFree(s)
+        k.LocalFree(s)
 
 
 def _current_user_sid() -> str:
-    import ctypes
-    from ctypes import wintypes
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-    token = wintypes.HANDLE()
-    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+    ctypes, w, a, k = _win()
+    token = w.HANDLE()
+    if not a.OpenProcessToken(k.GetCurrentProcess(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        n = wintypes.DWORD()
-        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(n))  # TokenUser: size query
+        n = w.DWORD()
+        a.GetTokenInformation(token, 1, None, 0, ctypes.byref(n))  # TokenUser: size query (fails by design)
         buf = ctypes.create_string_buffer(n.value)
-        if not advapi32.GetTokenInformation(token, 1, buf, n, ctypes.byref(n)):
+        if not a.GetTokenInformation(token, 1, ctypes.cast(buf, ctypes.c_void_p), n, ctypes.byref(n)):
             raise ctypes.WinError(ctypes.get_last_error())
-        psid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]  # TOKEN_USER.User.Sid
-        return _sid_string(psid)
+        return _sid_string(ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0])  # TOKEN_USER.User.Sid
     finally:
-        kernel32.CloseHandle(token)
+        k.CloseHandle(token)
 
 
 def _dacl_entries(path: Path) -> list[tuple[int, int, int, str]] | None:
-    import ctypes
-    from ctypes import wintypes
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ctypes, w, a, k = _win()
 
     class ACL(ctypes.Structure):
-        _fields_ = [("AclRevision", ctypes.c_ubyte), ("Sbz1", ctypes.c_ubyte), ("AclSize", wintypes.WORD),
-                    ("AceCount", wintypes.WORD), ("Sbz2", wintypes.WORD)]
+        _fields_ = [("AclRevision", ctypes.c_ubyte), ("Sbz1", ctypes.c_ubyte), ("AclSize", w.WORD),
+                    ("AceCount", w.WORD), ("Sbz2", w.WORD)]
 
     class ACE(ctypes.Structure):  # ACE_HEADER + ACCESS_MASK; the SID follows at offset 8
-        _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", wintypes.WORD),
-                    ("Mask", wintypes.DWORD)]
+        _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", w.WORD),
+                    ("Mask", w.DWORD)]
 
-    advapi32.GetNamedSecurityInfoW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
-                                               ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
-                                               ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
-    advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
     dacl, sd = ctypes.c_void_p(), ctypes.c_void_p()
     # SE_FILE_OBJECT = 1, DACL_SECURITY_INFORMATION = 4
-    err = advapi32.GetNamedSecurityInfoW(str(path), 1, 4, None, None, ctypes.byref(dacl), None, ctypes.byref(sd))
+    err = a.GetNamedSecurityInfoW(str(path), 1, 4, None, None, ctypes.byref(dacl), None, ctypes.byref(sd))
     if err:
         raise ctypes.WinError(err)
     try:
@@ -125,7 +140,7 @@ def _dacl_entries(path: Path) -> list[tuple[int, int, int, str]] | None:
         entries = []
         for i in range(acl.AceCount):
             pace = ctypes.c_void_p()
-            if not advapi32.GetAce(dacl, i, ctypes.byref(pace)):
+            if not a.GetAce(dacl, i, ctypes.byref(pace)):
                 raise ctypes.WinError(ctypes.get_last_error())
             ace = ctypes.cast(pace, ctypes.POINTER(ACE)).contents
             sid = _sid_string(pace.value + 8) if ace.AceType in (ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE) \
@@ -133,4 +148,4 @@ def _dacl_entries(path: Path) -> list[tuple[int, int, int, str]] | None:
             entries.append((ace.AceType, ace.AceFlags, ace.Mask, sid))
         return entries
     finally:
-        kernel32.LocalFree(sd)
+        k.LocalFree(sd)
