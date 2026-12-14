@@ -275,9 +275,34 @@ class DesktopDriver(Driver):
         walk(env["data"].get("tree", {}))
         return "\n".join(out)
 
-    def screenshot(self, path: Path) -> bool:
+    def screenshot(self, path: Path) -> list[Path]:
         try:
             scope = self._scope()
         except Abort:
             scope = ["--app", self.app]  # an audit screenshot must not turn into an error of its own
-        return bool(self.run("screenshot", *scope, str(path), headed=False).get("ok"))
+        shots = [path] if self.run("screenshot", *scope, str(path), headed=False).get("ok") else []
+        try:
+            shots += self._dialog_shots(path)
+        except (Abort, KeyError, TypeError):
+            pass
+        return shots
+
+    def _dialog_shots(self, path: Path) -> list[Path]:
+        """A modal child window (a Windows MessageBox) is a window of its own, so a screenshot of the chosen window
+        leaves it out (#2, W3). Each open one is saved next to `path` as <stem>-dialog[-N].png."""
+        if not self.window_spec or not self._window_id:
+            return []
+        env = self.run("find", "--window-id", self._window_id, "--role", "window", "--state", "modal", headed=False)
+        titles = {m.get("name") for m in env["data"].get("matches", [])} if env.get("ok") else set()
+        if not titles:
+            return []
+        wins = self.run("list-windows", "--app", self.app, headed=False)
+        wins = (wins.get("data") or []) if wins.get("ok") else []
+        pid = next((w.get("pid") for w in wins if w.get("id") == self._window_id), None)
+        shots = []
+        for w in wins:
+            if w.get("id") != self._window_id and w.get("pid") == pid and w.get("title") in titles:
+                out = path.with_name(f"{path.stem}-dialog{'-' + str(len(shots) + 1) if shots else ''}.png")
+                if self.run("screenshot", "--window-id", w["id"], str(out), headed=False).get("ok"):
+                    shots.append(out)
+        return shots

@@ -139,6 +139,11 @@ Every request needs `Authorization: Bearer <token>`.
 - The server refuses to start if the token file is readable by other users or the token is shorter than 16
   characters.
 - Tokens are compared in constant time and never logged.
+- **"Readable by other users" on Windows.** Mode bits mean nothing there, so the server reads the file's access
+  list instead. Only you, SYSTEM and Administrators may read the token file, the TLS key or a saved login. A file
+  under your own profile (`C:\Users\<you>`) inherits exactly that and passes, and so does a folder the server
+  creates itself (SYSTEM, Administrators and OWNER RIGHTS, owned by you). Anything else, such as Users or
+  Everyone, is refused, with an `icacls` command to fix it.
 - Without TLS it binds to loopback only. A non-loopback address such as `0.0.0.0` is refused, because plain HTTP
   would expose the token. You can override this with `--allow-remote`, but only behind a TLS proxy or an SSH tunnel.
 
@@ -148,6 +153,7 @@ Pass a certificate and key to serve HTTPS. With TLS on, a non-loopback address i
 
 ```bash
 # private CA + server cert (localhost, 127.0.0.1, ::1 + any extra names) + client cert; keys 0600
+# (also runs in Windows Git Bash)
 scripts/make-dev-certs.sh ~/.config/guide-server/tls DNS:trader-mac.local IP:192.168.1.20
 
 TLS=~/.config/guide-server/tls
@@ -165,6 +171,8 @@ curl -s --cacert $TLS/ca.crt -H "Authorization: Bearer $TOKEN" https://trader-ma
   a slow or silent client can't hold up other requests.
 - **Bad connections are logged in one line.** Failed handshakes, such as an untrusted certificate or plain HTTP
   sent to the TLS port, are logged as `connection rejected: …`.
+- **curl on Windows.** Git for Windows' curl (Schannel) insists on a revocation check, which the dev CA can't
+  answer (exit 60, "the revocation status is unknown"). Add `--ssl-no-revoke`. `--cacert` still decides trust.
 - **Your own CA.** `scripts/make-dev-certs.sh` makes a private CA for tests or a small LAN. Give clients `ca.crt`
   to trust. For anything wider, use certificates from your organisation's CA.
 

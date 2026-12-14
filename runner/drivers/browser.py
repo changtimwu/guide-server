@@ -33,6 +33,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .base import COMMON_LOCATOR_KEYS, Abort, ClickResult, Driver, Match
+from .private_file import exposure, fix_hint
 
 AGENT_BROWSER = os.environ.get("AGENT_BROWSER", "agent-browser")
 
@@ -157,9 +158,9 @@ class BrowserDriver(Driver):
             st = self.state_path.stat()
         except FileNotFoundError:
             return None
-        if st.st_mode & 0o077:
-            raise Abort("auth_state_error", f"the saved login {self.state_path.name} is readable by other users "
-                        "(chmod 600 it)")
+        if why := exposure(self.state_path):
+            raise Abort("auth_state_error", f"the saved login {self.state_path.name} is {why} "
+                        f"(run: {fix_hint(self.state_path)})")
         return st.st_mtime_ns
 
     def _replay_state(self) -> None:

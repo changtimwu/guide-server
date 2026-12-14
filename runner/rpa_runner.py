@@ -48,6 +48,7 @@ from typing import Any
 import yaml
 
 from drivers import Abort, BrowserDriver, Driver, Match, make_driver
+from drivers.private_file import exposure, fix_hint
 from guide_schema import PLACEHOLDER, checked_value, host_allowed, resolve_url, step_verb, validate_guide
 
 POLL_S = 0.3
@@ -139,8 +140,9 @@ class Runner:
             return
         self.audit_dir.mkdir(parents=True, exist_ok=True)
         path = self.audit_dir / f"{datetime.now():%Y%m%d-%H%M%S}-{result.action}-{label}.png"
-        if self.driver.screenshot(path):
-            result.audit.append(str(path))
+        got = self.driver.screenshot(path)  # True, or the files written (a desktop dialog may add its own)
+        if got:
+            result.audit += [str(p) for p in got] if isinstance(got, list) else [str(path)]
 
     # ---- guard rails --------------------------------------------------------
 
@@ -197,6 +199,8 @@ class Runner:
                     return result
                 t0 = time.monotonic()
                 if commit:
+                    if not any(a.endswith("-confirm.png") for a in result.audit):
+                        self.screenshot("confirm", result)  # the screen just before the irreversible step
                     result.commit_attempted = True  # from here on the outcome may be irreversible
                 try:
                     detail = self.step(verb, arg, params, result, commit)
@@ -380,8 +384,8 @@ def load_or_create_token(token_file: Path) -> tuple[str, str]:
             sys.exit("GUIDE_SERVER_TOKEN is too short (need at least 16 characters)")
         return env, "$GUIDE_SERVER_TOKEN"
     if token_file.exists():
-        if token_file.stat().st_mode & 0o077:
-            sys.exit(f"{token_file} is readable by other users; run: chmod 600 {token_file}")
+        if why := exposure(token_file):
+            sys.exit(f"{token_file} is {why}; run: {fix_hint(token_file)}")
         tok = token_file.read_text().strip()
         if len(tok) < 16:
             sys.exit(f"token in {token_file} is too short (need at least 16 characters)")
@@ -399,8 +403,8 @@ def tls_context(cert: Path, key: Path, client_ca: Path | None) -> ssl.SSLContext
     for f in [cert, key] + ([client_ca] if client_ca else []):
         if not f.is_file():
             sys.exit(f"TLS file not found: {f}")
-    if key.stat().st_mode & 0o077:
-        sys.exit(f"{key} is readable by other users; run: chmod 600 {key}")
+    if why := exposure(key):
+        sys.exit(f"{key} is {why}; run: {fix_hint(key)}")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
